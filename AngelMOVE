@@ -86,6 +86,11 @@ GEN.R4FixFallenArchangel = {
 	Busy = {},
 	LastFX = {},
 	Tools = {},
+	Settings = {
+		Flight = false,
+		FlingAura = false,
+		ReducedVFX = false,
+	},
 }
 
 local S = GEN.R4FixFallenArchangel
@@ -150,6 +155,18 @@ local CFG = {
 	FlightHoldTime = 1.1,
 
 	AwakeningDuration = 9.5,
+
+	FlightSpeed = 95,
+	FlightVerticalSpeed = 60,
+
+	FlingSpeed = 120,
+	FlingUpkick = 55,
+
+	GrabHoldThreshold = 0.45, -- how long you must hold 1/2/3 to grab instead of just hitting the normal move
+	GrabDuration = 1.1, -- how long the target stays attached to you before the yeet
+	VoidDistance = 100000, -- how far out you throw them
+	VoidHeight = 450,
+	VoidWaitBeforeReturn = 1.6, -- "wait a bit" before you teleport back
 }
 
 -- ================================================================
@@ -292,6 +309,12 @@ local function cleanupTracks()
 	end
 end
 
+-- NOTE: disableFlight/disableFlingAura are defined further down
+-- (after the mechanics they tear down). They're called from
+-- setupCharacter, AFTER this function, not from inside it — a
+-- `local function` declared later in the file is NOT a valid
+-- upvalue for code written above it; calling it from in here would
+-- silently resolve to a nonexistent global and do nothing.
 local function cleanupCharacter()
 	disconnectList(S.CharacterConnections)
 	cleanupTracks()
@@ -512,8 +535,9 @@ end
 local function allowedFX(key: string)
 	local now = os.clock()
 	local last = S.LastFX[key] or 0
+	local cooldown = S.Settings.ReducedVFX and CFG.VFXCooldown * 4 or CFG.VFXCooldown
 
-	if now - last < CFG.VFXCooldown then
+	if now - last < cooldown then
 		return false
 	end
 
@@ -1933,7 +1957,61 @@ end
 
 -- ================================================================
 -- CHARACTER SELECTOR NAME FIX
+-- Previous version only polled every 2s, so a label the game kept
+-- re-setting (or one created fresh after the poll already ran)
+-- would flash "Fallen Archangel" then snap back to "Garou". Fixed
+-- by hooking every matching label directly: once found, it gets a
+-- GetPropertyChangedSignal("Text") watcher that re-applies our name
+-- the instant the game tries to reset it, plus a live
+-- DescendantAdded watcher so a label created AFTER this runs still
+-- gets caught (not just ones that already existed at poll time).
 -- ================================================================
+
+local CHAR_TAB_ICON = "rbxassetid://6877232662"
+local hookedCharLabels: {[TextLabel]: boolean} = {}
+
+local function styleCharacterIcon(parent: Instance)
+	for _, sibling in ipairs(parent:GetChildren()) do
+		if sibling:IsA("ImageLabel") or sibling:IsA("ImageButton") then
+			pcall(function()
+				(sibling :: any).Image = CHAR_TAB_ICON
+			end)
+		end
+	end
+end
+
+local function hookCharacterLabel(label: TextLabel)
+	if hookedCharLabels[label] then
+		return
+	end
+	hookedCharLabels[label] = true
+
+	local function apply()
+		if label.Text ~= MOVESET_NAME then
+			label.Text = MOVESET_NAME
+		end
+	end
+
+	apply()
+
+	if label.Parent then
+		styleCharacterIcon(label.Parent)
+	end
+
+	-- Re-apply instantly if the game resets the text back, instead
+	-- of waiting on the next poll.
+	label:GetPropertyChangedSignal("Text"):Connect(function()
+		if label.Text == "Garou" or label.Text == "Hero Hunter" then
+			apply()
+		end
+	end)
+
+	label.AncestryChanged:Connect(function()
+		if not label.Parent then
+			hookedCharLabels[label] = nil
+		end
+	end)
+end
 
 local function fixCharacterSelection()
 	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
@@ -1942,12 +2020,29 @@ local function fixCharacterSelection()
 	end
 
 	for _, label in ipairs(playerGui:GetDescendants()) do
-		if label:IsA("TextLabel") then
-			if label.Text == "Garou" or label.Text == "Hero Hunter" then
-				label.Text = MOVESET_NAME
-			end
+		if label:IsA("TextLabel") and (label.Text == "Garou" or label.Text == "Hero Hunter") then
+			hookCharacterLabel(label)
 		end
 	end
+end
+
+-- Catches a label created AFTER this script starts (e.g. you open
+-- the character-select tab for the first time only after loading).
+local function watchForCharacterLabels()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return
+	end
+
+	playerGui.DescendantAdded:Connect(function(descendant)
+		if descendant:IsA("TextLabel") then
+			task.defer(function()
+				if descendant.Parent and (descendant.Text == "Garou" or descendant.Text == "Hero Hunter") then
+					hookCharacterLabel(descendant)
+				end
+			end)
+		end
+	end)
 end
 
 -- ================================================================
@@ -1999,6 +2094,697 @@ local function createAura(character: Model)
 end
 
 -- ================================================================
+-- PROCEDURAL FLIGHT POSE (no uploaded animation asset needed)
+-- "Own animation" done the honest way: I can't upload a real
+-- .rbxm AnimationId from here — that needs Studio's Animation
+-- Editor + Publish, which only runs on your machine. This instead
+-- drives the arm Motor6Ds directly every frame while flying, which
+-- is actually MORE reliable than a swapped AnimationId, since it
+-- can't conflict with whatever animation TSB's own state machine is
+-- trying to play on top of it.
+-- ================================================================
+
+local flightPoseConnection: RBXScriptConnection? = nil
+
+local function findMotor6D(character: Model, name: string): Motor6D?
+	for _, descendant in ipairs(character:GetDescendants()) do
+		if descendant:IsA("Motor6D") and descendant.Name == name then
+			return descendant
+		end
+	end
+	return nil
+end
+
+local function setFlightPose(character: Model, enabled: boolean)
+	if flightPoseConnection then
+		flightPoseConnection:Disconnect()
+		flightPoseConnection = nil
+	end
+
+	local rightShoulder = findMotor6D(character, "RightShoulder")
+	local leftShoulder = findMotor6D(character, "LeftShoulder")
+
+	if not rightShoulder or not leftShoulder then
+		return
+	end
+
+	local rightBase = rightShoulder.C0
+	local leftBase = leftShoulder.C0
+
+	if not enabled then
+		TweenService:Create(rightShoulder, TweenInfo.new(0.3), { C0 = rightBase }):Play()
+		TweenService:Create(leftShoulder, TweenInfo.new(0.3), { C0 = leftBase }):Play()
+		return
+	end
+
+	local rightUp = rightBase * CFrame.Angles(math.rad(-35), 0, math.rad(-20))
+	local leftUp = leftBase * CFrame.Angles(math.rad(-35), 0, math.rad(20))
+
+	TweenService:Create(rightShoulder, TweenInfo.new(0.35, Enum.EasingStyle.Back), { C0 = rightUp }):Play()
+	TweenService:Create(leftShoulder, TweenInfo.new(0.35, Enum.EasingStyle.Back), { C0 = leftUp }):Play()
+
+	-- Gentle bob so the pose doesn't look frozen.
+	local start = os.clock()
+	flightPoseConnection = RunService.Heartbeat:Connect(function()
+		if not rightShoulder.Parent or not leftShoulder.Parent then
+			if flightPoseConnection then
+				flightPoseConnection:Disconnect()
+				flightPoseConnection = nil
+			end
+			return
+		end
+
+		local wobble = math.sin((os.clock() - start) * 3) * math.rad(6)
+		rightShoulder.C0 = rightUp * CFrame.Angles(wobble, 0, 0)
+		leftShoulder.C0 = leftUp * CFrame.Angles(-wobble, 0, 0)
+	end)
+end
+
+-- ================================================================
+-- FLIGHT (press E to toggle). Wings + procedural pose above.
+-- ================================================================
+
+local isFlying = false
+local flightHeartbeat: RBXScriptConnection? = nil
+local flightWings: {Instance} = {}
+
+local function destroyFlightWings()
+	for _, instance in ipairs(flightWings) do
+		pcall(function()
+			instance:Destroy()
+		end)
+	end
+	flightWings = {}
+end
+
+local function createFlightWings(root: BasePart)
+	destroyFlightWings()
+
+	local palette = currentPalette()
+
+	for _, side in ipairs({ -1, 1 }) do
+		local wing = Instance.new("Part")
+		wing.Name = "FallenFlightWing"
+		wing.Anchored = false
+		wing.CanCollide = false
+		wing.Massless = true
+		wing.Material = Enum.Material.Neon
+		wing.Color = palette.Light
+		wing.Transparency = 0.1
+		wing.Size = Vector3.new(0.4, 6, 3)
+		wing.CFrame = root.CFrame * CFrame.new(side * 1.3, 0.8, 1) * CFrame.Angles(0, 0, math.rad(side * 30))
+		wing.Parent = getFXFolder()
+
+		local weld = Instance.new("Weld")
+		weld.Part0 = root
+		weld.Part1 = wing
+		weld.C0 = root.CFrame:ToObjectSpace(wing.CFrame)
+		weld.Parent = root
+
+		table.insert(flightWings, wing)
+		table.insert(flightWings, weld)
+	end
+
+	featherBurst(root, 14)
+end
+
+local function disableFlight()
+	if not isFlying then
+		return
+	end
+	isFlying = false
+
+	local character, humanoid, root = getCharacter()
+
+	if flightHeartbeat then
+		flightHeartbeat:Disconnect()
+		flightHeartbeat = nil
+	end
+
+	destroyFlightWings()
+
+	if character then
+		setFlightPose(character, false)
+	end
+
+	if humanoid then
+		humanoid.PlatformStand = false
+	end
+
+	if root then
+		local velocity = root:FindFirstChild("FallenFlightVelocity")
+		if velocity then
+			velocity:Destroy()
+		end
+
+		local gyro = root:FindFirstChild("FallenFlightGyro")
+		if gyro then
+			gyro:Destroy()
+		end
+	end
+
+	S.Settings.Flight = false
+end
+
+local function enableFlight()
+	if isFlying then
+		return
+	end
+
+	local character, humanoid, root = getCharacter()
+	if not character or not humanoid or not root or humanoid.Health <= 0 then
+		return
+	end
+
+	isFlying = true
+	S.Settings.Flight = true
+
+	humanoid.PlatformStand = true
+	createFlightWings(root)
+	setFlightPose(character, true)
+	divineBurst(root, 6, 0.3)
+
+	local bodyVelocity = Instance.new("BodyVelocity")
+	bodyVelocity.Name = "FallenFlightVelocity"
+	bodyVelocity.MaxForce = Vector3.new(1, 1, 1) * math.huge
+	bodyVelocity.Velocity = Vector3.zero
+	bodyVelocity.Parent = root
+
+	local bodyGyro = Instance.new("BodyGyro")
+	bodyGyro.Name = "FallenFlightGyro"
+	bodyGyro.MaxTorque = Vector3.new(1, 1, 1) * math.huge
+	bodyGyro.P = 3000
+	bodyGyro.D = 200
+	bodyGyro.CFrame = root.CFrame
+	bodyGyro.Parent = root
+
+	flightHeartbeat = RunService.Heartbeat:Connect(function()
+		if not isFlying or not root.Parent or humanoid.Health <= 0 then
+			disableFlight()
+			return
+		end
+
+		local camera = Workspace.CurrentCamera
+		if not camera then
+			return
+		end
+
+		local cf = camera.CFrame
+		local moveDirection = Vector3.zero
+
+		if UserInputService:IsKeyDown(Enum.KeyCode.W) then
+			moveDirection += cf.LookVector
+		end
+		if UserInputService:IsKeyDown(Enum.KeyCode.S) then
+			moveDirection -= cf.LookVector
+		end
+		if UserInputService:IsKeyDown(Enum.KeyCode.A) then
+			moveDirection -= cf.RightVector
+		end
+		if UserInputService:IsKeyDown(Enum.KeyCode.D) then
+			moveDirection += cf.RightVector
+		end
+		if UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+			moveDirection += Vector3.new(0, 1, 0)
+		end
+		if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then
+			moveDirection -= Vector3.new(0, 1, 0)
+		end
+
+		if moveDirection.Magnitude > 0.01 then
+			moveDirection = moveDirection.Unit
+			bodyVelocity.Velocity = Vector3.new(
+				moveDirection.X * CFG.FlightSpeed,
+				moveDirection.Y * CFG.FlightVerticalSpeed,
+				moveDirection.Z * CFG.FlightSpeed
+			)
+			bodyGyro.CFrame = CFrame.new(root.Position, root.Position + Vector3.new(moveDirection.X, 0, moveDirection.Z))
+		else
+			bodyVelocity.Velocity = Vector3.zero
+		end
+	end)
+end
+
+local function toggleFlight()
+	if isFlying then
+		disableFlight()
+	else
+		enableFlight()
+	end
+end
+
+-- ================================================================
+-- FLING AURA (settings-panel toggle): a spinning ring welded to
+-- you; anyone who touches it gets flung away.
+-- ================================================================
+
+local flingRingPart: BasePart? = nil
+local flingSpinConnection: RBXScriptConnection? = nil
+local flingTouchConnection: RBXScriptConnection? = nil
+
+local function disableFlingAura()
+	if flingSpinConnection then
+		flingSpinConnection:Disconnect()
+		flingSpinConnection = nil
+	end
+	if flingTouchConnection then
+		flingTouchConnection:Disconnect()
+		flingTouchConnection = nil
+	end
+	if flingRingPart then
+		pcall(function()
+			flingRingPart:Destroy()
+		end)
+		flingRingPart = nil
+	end
+	S.Settings.FlingAura = false
+end
+
+local function enableFlingAura()
+	disableFlingAura()
+
+	local character, humanoid, root = getCharacter()
+	if not character or not root then
+		return
+	end
+
+	local palette = currentPalette()
+
+	local ring = Instance.new("Part")
+	ring.Name = "FallenFlingRing"
+	ring.Shape = Enum.PartType.Cylinder
+	ring.Material = Enum.Material.Neon
+	ring.Color = palette.Secondary
+	ring.Transparency = 0.2
+	ring.Size = Vector3.new(0.6, 9, 9)
+	ring.Anchored = false
+	ring.CanCollide = false
+	ring.Massless = true
+	ring.CFrame = root.CFrame * CFrame.Angles(0, 0, math.rad(90))
+	ring.Parent = getFXFolder()
+
+	local light = Instance.new("PointLight", ring)
+	light.Color = palette.Light
+	light.Brightness = 5
+	light.Range = 16
+
+	local weld = Instance.new("Weld")
+	weld.Part0 = root
+	weld.Part1 = ring
+	weld.C0 = root.CFrame:ToObjectSpace(ring.CFrame)
+	weld.Parent = root
+
+	flingRingPart = ring
+
+	flingSpinConnection = RunService.Heartbeat:Connect(function(dt)
+		if not ring.Parent then
+			disableFlingAura()
+			return
+		end
+		weld.C0 = weld.C0 * CFrame.Angles(0, math.rad(360 * dt), 0)
+	end)
+
+	local lastFlingTime: {[Model]: number} = {}
+
+	flingTouchConnection = ring.Touched:Connect(function(hit)
+		local hitCharacter = hit.Parent
+		if not hitCharacter or hitCharacter == character then
+			return
+		end
+
+		local otherHumanoid = hitCharacter:FindFirstChildOfClass("Humanoid")
+		local otherRoot = hitCharacter:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+		if not otherHumanoid or not otherRoot or otherHumanoid.Health <= 0 then
+			return
+		end
+
+		local now = os.clock()
+		if now - (lastFlingTime[hitCharacter] or 0) < 0.5 then
+			return
+		end
+		lastFlingTime[hitCharacter] = now
+
+		local direction = otherRoot.Position - root.Position
+		if direction.Magnitude < 0.1 then
+			direction = Vector3.new(0, 0, 1)
+		end
+		direction = direction.Unit
+
+		local flingVelocity = Instance.new("BodyVelocity")
+		flingVelocity.Name = "FallenFlingVelocity"
+		flingVelocity.MaxForce = Vector3.new(1, 1, 1) * math.huge
+		flingVelocity.Velocity = direction * CFG.FlingSpeed + Vector3.new(0, CFG.FlingUpkick, 0)
+		flingVelocity.Parent = otherRoot
+		Debris:AddItem(flingVelocity, 0.25)
+
+		divineBurst(otherRoot, 7, 0.3)
+		playImpactSound(otherRoot, 1)
+	end)
+end
+
+local function toggleFlingAura()
+	if S.Settings.FlingAura then
+		disableFlingAura()
+	else
+		enableFlingAura()
+	end
+end
+
+-- ================================================================
+-- HOLD-TO-GRAB VOID YEET (Moves 1, 2, 3 only — per spec)
+--
+-- HONEST CAVEAT: moving another player's HumanoidRootPart from your
+-- own LocalScript only changes what YOU see unless TSB's own server
+-- already grants some authority over that movement (shared network
+-- ownership, a remote the game itself fires, etc). This builds the
+-- full local effect exactly as described — attach, carry off the
+-- map, invisible floor under you only, wait, return — but whether
+-- the other player actually falls for everyone else depends on
+-- things this client-side script can't control. Test it and see;
+-- don't take "insta-kill" as a guarantee against a real opponent in
+-- a server you don't control.
+-- ================================================================
+
+local function voidYeetGrab(token: number)
+	if S.Busy.Grab then
+		return
+	end
+	S.Busy.Grab = true
+
+	local character, humanoid, root = getCharacter()
+	if not character or not humanoid or not root then
+		S.Busy.Grab = nil
+		return
+	end
+
+	local target = findClosestTarget(root.Position)
+	if not target then
+		S.Busy.Grab = nil
+		return
+	end
+
+	local targetRoot = target:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local targetHumanoid = target:FindFirstChildOfClass("Humanoid")
+
+	if not targetRoot or not targetHumanoid or targetHumanoid.Health <= 0 then
+		S.Busy.Grab = nil
+		return
+	end
+
+	local originalCFrame = root.CFrame
+
+	createCutsceneText("JUDGMENT GRASP", 1.3)
+	divineBurst(root, 9, 0.3)
+	featherBurst(root, 16)
+	playImpactSound(targetRoot, 1.2)
+
+	-- Attach: target glued in front of you for CFG.GrabDuration.
+	local holdStart = os.clock()
+	local holdConnection
+	holdConnection = RunService.Heartbeat:Connect(function()
+		if token ~= S.Token or os.clock() - holdStart > CFG.GrabDuration then
+			if holdConnection then
+				holdConnection:Disconnect()
+			end
+			return
+		end
+
+		if not root.Parent or not targetRoot.Parent then
+			if holdConnection then
+				holdConnection:Disconnect()
+			end
+			return
+		end
+
+		targetRoot.CFrame = root.CFrame * CFrame.new(0, 0, -4)
+		targetRoot.AssemblyLinearVelocity = Vector3.zero
+
+		if math.random() < 0.3 then
+			featherBurst(targetRoot, 3)
+		end
+	end)
+
+	task.wait(CFG.GrabDuration)
+
+	if token ~= S.Token or not root.Parent or not targetRoot.Parent then
+		S.Busy.Grab = nil
+		return
+	end
+
+	-- THE VOID YEET.
+	local destination = root.Position
+		+ Vector3.new(0, CFG.VoidHeight, 0)
+		+ root.CFrame.LookVector * CFG.VoidDistance
+
+	local floor = Instance.new("Part")
+	floor.Name = "FallenVoidFloor"
+	floor.Anchored = true
+	floor.CanCollide = true
+	floor.Transparency = 1
+	floor.Size = Vector3.new(60, 4, 60)
+	floor.CFrame = CFrame.new(destination - Vector3.new(0, 4, 0))
+	floor.Parent = getFXFolder()
+
+	root.CFrame = CFrame.new(destination)
+	targetRoot.CFrame = CFrame.new(destination + Vector3.new(0, 0, 10))
+
+	divineBurst(root, 16, 0.5)
+	divineRing(root, 5, 50, 0.6)
+	playImpactSound(root, 1.6)
+	createCutsceneText("CAST INTO THE VOID", 1.6)
+
+	task.wait(CFG.VoidWaitBeforeReturn)
+
+	if token == S.Token and root.Parent then
+		root.CFrame = originalCFrame
+		divineBurst(root, 10, 0.4)
+	end
+
+	pcall(function()
+		floor:Destroy()
+	end)
+
+	task.delay(0.3, function()
+		S.Busy.Grab = nil
+	end)
+end
+
+local function setupHoldGrabKeybinds(token: number)
+	local heldSince: {[Enum.KeyCode]: number} = {}
+	local grabKeys = {
+		[Enum.KeyCode.One] = true,
+		[Enum.KeyCode.Two] = true,
+		[Enum.KeyCode.Three] = true,
+	}
+
+	addCharacterConnection(
+		UserInputService.InputBegan:Connect(function(input, processed)
+			if processed or token ~= S.Token then
+				return
+			end
+			if grabKeys[input.KeyCode] then
+				heldSince[input.KeyCode] = os.clock()
+			end
+		end)
+	)
+
+	addCharacterConnection(
+		UserInputService.InputEnded:Connect(function(input, processed)
+			if token ~= S.Token then
+				return
+			end
+			if not grabKeys[input.KeyCode] then
+				return
+			end
+
+			local startedAt = heldSince[input.KeyCode]
+			heldSince[input.KeyCode] = nil
+
+			if not startedAt or processed then
+				return
+			end
+
+			if os.clock() - startedAt >= CFG.GrabHoldThreshold then
+				task.spawn(voidYeetGrab, token)
+			end
+		end)
+	)
+end
+
+local function setupExtraKeybinds(token: number)
+	addCharacterConnection(
+		UserInputService.InputBegan:Connect(function(input, processed)
+			if processed or token ~= S.Token then
+				return
+			end
+
+			if input.KeyCode == Enum.KeyCode.E then
+				toggleFlight()
+			end
+		end)
+	)
+end
+
+-- ================================================================
+-- CUSTOM SETTINGS GUI
+-- Small gear button bottom-right opens a panel with toggle rows.
+-- Built once (not per-character) so it survives respawns.
+-- ================================================================
+
+local function createToggleRow(parent: Instance, labelText: string, order: number, onToggle: (boolean) -> ())
+	local row = Instance.new("Frame")
+	row.Name = labelText .. "Row"
+	row.Size = UDim2.new(1, -16, 0, 36)
+	row.BackgroundTransparency = 1
+	row.LayoutOrder = order
+	row.Parent = parent
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(0.6, 0, 1, 0)
+	label.BackgroundTransparency = 1
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 15
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.TextColor3 = DIVINE_WHITE
+	label.Text = labelText
+	label.Parent = row
+
+	local button = Instance.new("TextButton")
+	button.Size = UDim2.new(0.38, 0, 0.8, 0)
+	button.Position = UDim2.new(0.62, 0, 0.1, 0)
+	button.AutoButtonColor = false
+	button.Font = Enum.Font.GothamBold
+	button.TextSize = 13
+	button.Text = "OFF"
+	button.BackgroundColor3 = Color3.fromRGB(70, 20, 20)
+	button.TextColor3 = DIVINE_WHITE
+	button.Parent = row
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 6)
+	corner.Parent = button
+
+	local state = false
+
+	button.Activated:Connect(function()
+		state = not state
+		button.Text = state and "ON" or "OFF"
+		button.BackgroundColor3 = state and Color3.fromRGB(30, 110, 60) or Color3.fromRGB(70, 20, 20)
+
+		local ok, err = pcall(onToggle, state)
+		if not ok then
+			warn("[FallenArchangel] toggle error: " .. tostring(err))
+		end
+	end)
+
+	return button
+end
+
+local function buildSettingsGui()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return
+	end
+
+	if playerGui:FindFirstChild("FallenArchangel_Settings") then
+		return
+	end
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "FallenArchangel_Settings"
+	screenGui.ResetOnSpawn = false
+	screenGui.DisplayOrder = 40
+	screenGui.Parent = playerGui
+
+	local toggleButton = Instance.new("TextButton")
+	toggleButton.Name = "OpenButton"
+	toggleButton.Size = UDim2.new(0, 46, 0, 46)
+	toggleButton.Position = UDim2.new(1, -60, 1, -120)
+	toggleButton.AnchorPoint = Vector2.new(0, 0)
+	toggleButton.Font = Enum.Font.GothamBold
+	toggleButton.Text = "FA"
+	toggleButton.TextSize = 16
+	toggleButton.TextColor3 = DIVINE_GOLD
+	toggleButton.BackgroundColor3 = Color3.fromRGB(14, 10, 20)
+	toggleButton.Parent = screenGui
+
+	local openCorner = Instance.new("UICorner")
+	openCorner.CornerRadius = UDim.new(1, 0)
+	openCorner.Parent = toggleButton
+
+	local openStroke = Instance.new("UIStroke")
+	openStroke.Color = DIVINE_GOLD
+	openStroke.Thickness = 1.5
+	openStroke.Parent = toggleButton
+
+	local panel = Instance.new("Frame")
+	panel.Name = "Panel"
+	panel.Size = UDim2.new(0, 230, 0, 170)
+	panel.Position = UDim2.new(1, -290, 1, -300)
+	panel.BackgroundColor3 = Color3.fromRGB(10, 8, 16)
+	panel.BackgroundTransparency = 0.1
+	panel.Visible = false
+	panel.Parent = screenGui
+
+	local panelCorner = Instance.new("UICorner")
+	panelCorner.CornerRadius = UDim.new(0, 10)
+	panelCorner.Parent = panel
+
+	local panelStroke = Instance.new("UIStroke")
+	panelStroke.Color = DIVINE_GOLD
+	panelStroke.Thickness = 1.5
+	panelStroke.Parent = panel
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, 0, 0, 32)
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 16
+	title.TextColor3 = DIVINE_GOLD
+	title.Text = "THE FALLEN ARCHANGEL"
+	title.Parent = panel
+
+	local list = Instance.new("Frame")
+	list.Size = UDim2.new(1, 0, 1, -36)
+	list.Position = UDim2.new(0, 0, 0, 36)
+	list.BackgroundTransparency = 1
+	list.Parent = panel
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 4)
+	layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	layout.Parent = list
+
+	local padding = Instance.new("UIPadding")
+	padding.PaddingLeft = UDim.new(0, 8)
+	padding.PaddingTop = UDim.new(0, 4)
+	padding.Parent = list
+
+	createToggleRow(list, "Flight (E)", 1, function(state)
+		if state ~= isFlying then
+			toggleFlight()
+		end
+	end)
+
+	createToggleRow(list, "Fling Aura", 2, function(state)
+		if state then
+			enableFlingAura()
+		else
+			disableFlingAura()
+		end
+	end)
+
+	createToggleRow(list, "Reduced VFX", 3, function(state)
+		S.Settings.ReducedVFX = state
+	end)
+
+	toggleButton.Activated:Connect(function()
+		panel.Visible = not panel.Visible
+	end)
+end
+
+-- ================================================================
 -- CHARACTER SETUP (respawn safe)
 -- ================================================================
 
@@ -2007,6 +2793,8 @@ local function setupCharacter(character: Model)
 	local token = S.Token
 
 	cleanupCharacter()
+	pcall(disableFlight)
+	pcall(disableFlingAura)
 
 	local humanoid = character:WaitForChild("Humanoid") :: Humanoid
 	local root = character:WaitForChild("HumanoidRootPart") :: BasePart
@@ -2015,6 +2803,8 @@ local function setupCharacter(character: Model)
 	setupMoveHandler(character, humanoid, root, token)
 	setupM1()
 	setupFallbackKeybinds(token)
+	setupHoldGrabKeybinds(token)
+	setupExtraKeybinds(token)
 
 	task.spawn(function()
 		task.wait(0.3)
@@ -2051,15 +2841,22 @@ end)
 -- START
 -- ================================================================
 
+buildSettingsGui()
+watchForCharacterLabels()
+
 if LocalPlayer.Character then
 	task.spawn(setupCharacter, LocalPlayer.Character)
 end
 
-addCharacterConnection(
-	LocalPlayer.CharacterAdded:Connect(function(character)
-		task.wait(0.2)
-		setupCharacter(character)
-	end)
-)
+-- NOT passed through addCharacterConnection on purpose: that list
+-- gets disconnected by cleanupCharacter() on every single respawn
+-- (inside setupCharacter). Storing THIS connection there would mean
+-- it disconnects itself the moment it fires once, so a second death
+-- would never call setupCharacter again. This one lives for the
+-- whole script session instead.
+LocalPlayer.CharacterAdded:Connect(function(character)
+	task.wait(0.2)
+	setupCharacter(character)
+end)
 
 print("[R4FIX] THE FALLEN ARCHANGEL loaded")
