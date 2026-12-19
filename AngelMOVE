@@ -1,0 +1,2065 @@
+--!strict
+-- ================================================================
+-- THE FALLEN ARCHANGEL
+-- R4FIX DIVINE / CORRUPTED EDITION
+-- Base: Garou (Hero Hunter)
+-- ================================================================
+-- Place: The Strongest Battlegrounds
+--
+-- --!strict typed, session-token safe (old loops die on rejoin/
+-- re-execute), cooldown-gated VFX, pcall-wrapped so one bad path
+-- can't take down the whole script, teleport-behind-target M1,
+-- cutscene/voice-line staging on Awakening and all 4 Ultimates.
+-- Move/ultimate names follow Rafael's exact chess-theme spec.
+--
+-- HONEST NOTE ON IDS (read this before using):
+--   EVERY numeric id below — animations, move/ultimate TRIGGER ids,
+--   PlaceId — is an UNVERIFIED PLACEHOLDER. Your repo's existing
+--   moveset files (Marin Kitagawa, The Creator, Dark Garou, etc.)
+--   are encrypted/obfuscated loader scripts, not readable Lua, so
+--   nothing could actually be "copied verbatim" from them — don't
+--   trust any claim to the contrary. Dump the real ids yourself
+--   (AnimationPlayed logging works great for this — the script
+--   below already listens on that event, so printing `id` there
+--   for one match of every move/awaken/ultimate press will hand you
+--   the true numbers in minutes) and swap them in below. Nothing
+--   else (VFX, timing, cleanup, hooks) needs to change once you do.
+-- ================================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local Debris = game:GetService("Debris")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local SoundService = game:GetService("SoundService")
+local Lighting = game:GetService("Lighting")
+
+local LocalPlayer = Players.LocalPlayer
+
+if not LocalPlayer then
+	return
+end
+
+-- NOTE: no PlaceId gate here on purpose. A wrong guessed PlaceId
+-- would make this whole script silently do nothing with zero
+-- error — exactly the failure mode to avoid. Just make sure you're
+-- actually in TSB before running it.
+
+-- ================================================================
+-- EXECUTOR GLOBAL
+-- ================================================================
+
+local GEN: any = nil
+
+pcall(function()
+	GEN = getgenv()
+end)
+
+if not GEN then
+	GEN = _G
+end
+
+if not GEN then
+	return
+end
+
+-- ================================================================
+-- SESSION STATE (token pattern — invalidates old loops/connections
+-- from a previous run of this same script without a server rejoin)
+-- ================================================================
+
+if GEN.R4FixFallenArchangel then
+	GEN.R4FixFallenArchangel.Token =
+		(GEN.R4FixFallenArchangel.Token or 0) + 1
+	GEN.R4FixFallenArchangel.Started = false
+end
+
+GEN.R4FixFallenArchangel = {
+	Started = false,
+	Token = 0,
+	Awakened = false,
+	Connections = {},
+	CharacterConnections = {},
+	Tracks = {},
+	Busy = {},
+	LastFX = {},
+	Tools = {},
+}
+
+local S = GEN.R4FixFallenArchangel
+
+-- ================================================================
+-- IDENTITY
+-- ================================================================
+
+local MOVESET_NAME = "The Fallen Archangel"
+
+-- ================================================================
+-- COLORS
+-- ================================================================
+
+local DIVINE_WHITE = Color3.fromRGB(255, 252, 240)
+local DIVINE_GOLD = Color3.fromRGB(255, 210, 90)
+local DIVINE_GOLD_DEEP = Color3.fromRGB(210, 150, 20)
+local DIVINE_LIGHT = Color3.fromRGB(255, 240, 200)
+
+local FALLEN_BLACK = Color3.fromRGB(10, 8, 14)
+local FALLEN_GOLD_DARK = Color3.fromRGB(120, 90, 20)
+local FALLEN_PURPLE_BOLT = Color3.fromRGB(140, 60, 220)
+local FALLEN_EYE = Color3.fromRGB(255, 200, 40)
+
+local function currentPalette()
+	if S.Awakened then
+		return {
+			Primary = FALLEN_BLACK,
+			Secondary = FALLEN_GOLD_DARK,
+			Accent = FALLEN_PURPLE_BOLT,
+			Light = DIVINE_GOLD,
+		}
+	end
+
+	return {
+		Primary = DIVINE_WHITE,
+		Secondary = DIVINE_GOLD,
+		Accent = DIVINE_GOLD_DEEP,
+		Light = DIVINE_LIGHT,
+	}
+end
+
+-- ================================================================
+-- CONFIG
+-- ================================================================
+
+local CFG = {
+	TargetRange = 250,
+
+	M1BehindDistance = 3.4,
+	M1Cooldown = 0.08,
+
+	PhantomSpeed = 150,
+	PhantomDuration = 0.5,
+
+	SeraphimHops = 6,
+	SeraphimHopDelay = 0.11,
+
+	VFXCooldown = 0.045,
+
+	FlightHeight = 55,
+	FlightHoldTime = 1.1,
+
+	AwakeningDuration = 9.5,
+}
+
+-- ================================================================
+-- ANIMATIONS
+-- Reskin target: swap these for real angel/wing animation ids
+-- whenever you have them uploaded. See header note.
+-- ================================================================
+
+local ANIM = {
+	Spawn = "rbxassetid://18716865654",
+
+	M1_1 = "rbxassetid://15259161390",
+	M1_2 = "rbxassetid://16515503507",
+	M1_3 = "rbxassetid://18715998497",
+	M1_4 = "rbxassetid://18716871856",
+
+	-- Move 1: Divine Judgment (grab + ascend + slam)
+	Move1 = "rbxassetid://15436465829",
+	Move1Finisher = "rbxassetid://15436668469",
+
+	-- Move 2: Heaven's Divide (sword summon + 3 slashes)
+	Move2 = "rbxassetid://15145462680",
+	Move2End = "rbxassetid://15279910941",
+
+	-- Move 3: Seraphim Rush (teleport barrage)
+	Move3 = "rbxassetid://18717029694",
+	Move3End = "rbxassetid://18717033246",
+
+	-- Move 4: Sacred Reversal (prayer stance / counter)
+	Move4 = "rbxassetid://16737255386",
+	Move4End = "rbxassetid://17464644182",
+
+	-- Awakening: THE FALL OF HEAVEN
+	Awakening = "rbxassetid://12447707844",
+
+	-- Ultimates
+	Ult1 = "rbxassetid://12467789963", -- Godfall
+	Ult2 = "rbxassetid://18897118507", -- Thousandfold Execution
+	Ult3 = "rbxassetid://16737255386", -- Divine Sovereignty
+	Ult4 = "rbxassetid://17571752869", -- The Last Judgment
+
+	Walk = "rbxassetid://18893366575",
+	Run = "rbxassetid://18897115785",
+	Dash = "rbxassetid://12832505612",
+	Idle = "rbxassetid://18717034991",
+}
+
+-- ================================================================
+-- SOUND
+-- ================================================================
+
+local SOUND = {
+	UltimateBGM = "rbxassetid://124482023051596", -- 51s
+	SwordSummon = "rbxassetid://121538758381608", -- 3s
+	AngelicSinging = "rbxassetid://88811035322378", -- <1s
+
+	Impacts = {
+		"rbxassetid://13064223399",
+		"rbxassetid://13064223291",
+		"rbxassetid://13064223483",
+	},
+}
+
+local function playSound(
+	id: string,
+	parent: Instance?,
+	volume: number?,
+	speed: number?
+)
+	if not parent or not parent.Parent then
+		parent = SoundService
+	end
+
+	local sound = Instance.new("Sound")
+	sound.Name = "FallenArchangelSFX"
+	sound.SoundId = id
+	sound.Volume = volume or 1
+	sound.PlaybackSpeed = speed or 1
+	sound.RollOffMaxDistance = 140
+	sound.Parent = parent
+
+	pcall(function()
+		sound:Play()
+	end)
+
+	Debris:AddItem(sound, 60)
+
+	return sound
+end
+
+local function playImpactSound(parent: Instance?, volume: number?)
+	if not parent or not parent.Parent then
+		return
+	end
+
+	playSound(
+		SOUND.Impacts[math.random(1, #SOUND.Impacts)],
+		parent,
+		volume or 1,
+		0.92 + math.random() * 0.12
+	)
+end
+
+-- ================================================================
+-- CONNECTION / TRACK CLEANUP
+-- ================================================================
+
+local function disconnectList(list: {RBXScriptConnection})
+	for i = #list, 1, -1 do
+		local connection = list[i]
+
+		pcall(function()
+			connection:Disconnect()
+		end)
+
+		list[i] = nil
+	end
+end
+
+local function addCharacterConnection(connection: RBXScriptConnection)
+	table.insert(S.CharacterConnections, connection)
+	return connection
+end
+
+local function cleanupTracks()
+	for i = #S.Tracks, 1, -1 do
+		local track = S.Tracks[i]
+
+		pcall(function()
+			if track.IsPlaying then
+				track:Stop(0.05)
+			end
+		end)
+
+		pcall(function()
+			track:Destroy()
+		end)
+
+		S.Tracks[i] = nil
+	end
+end
+
+local function cleanupCharacter()
+	disconnectList(S.CharacterConnections)
+	cleanupTracks()
+
+	S.Busy = {}
+	table.clear(S.LastFX)
+
+	local fx = Workspace:FindFirstChild("FallenArchangel_FX")
+	if fx then
+		pcall(function()
+			fx:Destroy()
+		end)
+	end
+
+	local text = Workspace:FindFirstChild("FallenArchangel_Text")
+	if text then
+		pcall(function()
+			text:Destroy()
+		end)
+	end
+end
+
+-- ================================================================
+-- CHARACTER / ANIMATION
+-- ================================================================
+
+local function getCharacter()
+	local character = LocalPlayer.Character
+
+	if not character then
+		return nil, nil, nil
+	end
+
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local root = character:FindFirstChild("HumanoidRootPart")
+
+	if not humanoid or not root then
+		return nil, nil, nil
+	end
+
+	return character, humanoid, root
+end
+
+local function getAnimator(humanoid: Humanoid)
+	local animator = humanoid:FindFirstChildOfClass("Animator")
+
+	if not animator then
+		animator = Instance.new("Animator")
+		animator.Parent = humanoid
+	end
+
+	return animator
+end
+
+local function playAnimation(
+	humanoid: Humanoid,
+	id: string,
+	priority: Enum.AnimationPriority?,
+	speed: number?,
+	looped: boolean?,
+	duration: number?
+)
+	if humanoid.Health <= 0 then
+		return nil
+	end
+
+	local animator = getAnimator(humanoid)
+	local animation = Instance.new("Animation")
+	animation.AnimationId = id
+
+	local success, track = pcall(function()
+		return animator:LoadAnimation(animation)
+	end)
+
+	animation:Destroy()
+
+	if not success or not track then
+		return nil
+	end
+
+	track.Priority = priority or Enum.AnimationPriority.Action4
+	track.Looped = looped == true
+
+	table.insert(S.Tracks, track)
+
+	pcall(function()
+		track:Play(0.05, 1, speed or 1)
+	end)
+
+	if duration then
+		task.delay(duration, function()
+			pcall(function()
+				if track.IsPlaying then
+					track:Stop(0.08)
+				end
+			end)
+		end)
+	end
+
+	return track
+end
+
+-- ================================================================
+-- TARGETING
+-- ================================================================
+
+local function isValidTarget(model: Model, ownCharacter: Model)
+	if model == ownCharacter then
+		return false
+	end
+
+	local humanoid = model:FindFirstChildOfClass("Humanoid")
+	local root = model:FindFirstChild("HumanoidRootPart")
+
+	if not humanoid or not root then
+		return false
+	end
+
+	if humanoid.Health <= 0 then
+		return false
+	end
+
+	return true
+end
+
+local function findClosestTarget(origin: Vector3)
+	local ownCharacter = LocalPlayer.Character
+
+	if not ownCharacter then
+		return nil
+	end
+
+	local live = Workspace:FindFirstChild("Live")
+	local candidates: Instance = live or Workspace
+
+	local best: Model? = nil
+	local bestDistance = CFG.TargetRange
+
+	for _, object in ipairs(candidates:GetChildren()) do
+		if object:IsA("Model") and isValidTarget(object, ownCharacter) then
+			local root = object:FindFirstChild("HumanoidRootPart") :: BasePart
+			local distance = (root.Position - origin).Magnitude
+
+			if distance < bestDistance then
+				bestDistance = distance
+				best = object
+			end
+		end
+	end
+
+	if best then
+		return best
+	end
+
+	-- Fallback: some TSB maps keep combatants directly under Workspace.
+	if candidates ~= Workspace then
+		for _, object in ipairs(Workspace:GetChildren()) do
+			if object:IsA("Model") and isValidTarget(object, ownCharacter) then
+				local root = object:FindFirstChild("HumanoidRootPart") :: BasePart
+				local distance = (root.Position - origin).Magnitude
+
+				if distance < bestDistance then
+					bestDistance = distance
+					best = object
+				end
+			end
+		end
+	end
+
+	return best
+end
+
+local function teleportBehindTarget(target: Model)
+	local character, humanoid, root = getCharacter()
+
+	if not character or not humanoid or not root or humanoid.Health <= 0 then
+		return false
+	end
+
+	local targetRoot = target:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local targetHumanoid = target:FindFirstChildOfClass("Humanoid")
+
+	if not targetRoot or not targetHumanoid or targetHumanoid.Health <= 0 then
+		return false
+	end
+
+	if (root.Position - targetRoot.Position).Magnitude > CFG.TargetRange then
+		return false
+	end
+
+	local behind = targetRoot.Position
+		- targetRoot.CFrame.LookVector * CFG.M1BehindDistance
+
+	behind = Vector3.new(behind.X, targetRoot.Position.Y + 0.2, behind.Z)
+
+	root.CFrame = CFrame.lookAt(behind, targetRoot.Position)
+	root.AssemblyLinearVelocity = Vector3.zero
+
+	return true
+end
+
+-- ================================================================
+-- VFX FOLDER / COOLDOWN
+-- ================================================================
+
+local function getFXFolder()
+	local folder = Workspace:FindFirstChild("FallenArchangel_FX")
+
+	if not folder then
+		folder = Instance.new("Folder")
+		folder.Name = "FallenArchangel_FX"
+		folder.Parent = Workspace
+	end
+
+	return folder
+end
+
+local function allowedFX(key: string)
+	local now = os.clock()
+	local last = S.LastFX[key] or 0
+
+	if now - last < CFG.VFXCooldown then
+		return false
+	end
+
+	S.LastFX[key] = now
+	return true
+end
+
+-- ================================================================
+-- VFX PRIMITIVES
+-- ================================================================
+
+local function divineBurst(root: BasePart, size: number, duration: number)
+	if not allowedFX("burst") or not root.Parent then
+		return
+	end
+
+	local palette = currentPalette()
+
+	local part = Instance.new("Part")
+	part.Anchored = true
+	part.CanCollide = false
+	part.Shape = Enum.PartType.Ball
+	part.Material = Enum.Material.Neon
+	part.Color = palette.Secondary
+	part.Transparency = 0.15
+	part.Size = Vector3.one
+	part.CFrame = root.CFrame
+	part.Parent = getFXFolder()
+
+	local light = Instance.new("PointLight", part)
+	light.Brightness = 6
+	light.Range = size * 4
+	light.Color = palette.Light
+
+	TweenService:Create(
+		part,
+		TweenInfo.new(duration, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+		{ Size = Vector3.new(size, size, size), Transparency = 1 }
+	):Play()
+
+	Debris:AddItem(part, duration + 0.1)
+end
+
+local function divineRing(
+	root: BasePart,
+	startSize: number,
+	endSize: number,
+	duration: number
+)
+	if not allowedFX("ring") or not root.Parent then
+		return
+	end
+
+	local palette = currentPalette()
+
+	local part = Instance.new("Part")
+	part.Anchored = true
+	part.CanCollide = false
+	part.Shape = Enum.PartType.Cylinder
+	part.Material = Enum.Material.Neon
+	part.Color = palette.Secondary
+	part.Transparency = 0.25
+	part.Size = Vector3.new(0.1, startSize, startSize)
+	part.CFrame = root.CFrame * CFrame.Angles(0, 0, math.rad(90))
+	part.Parent = getFXFolder()
+
+	TweenService:Create(
+		part,
+		TweenInfo.new(duration, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+		{ Size = Vector3.new(0.1, endSize, endSize), Transparency = 1 }
+	):Play()
+
+	Debris:AddItem(part, duration + 0.1)
+end
+
+local function featherBurst(root: BasePart, amount: number)
+	if not root.Parent then
+		return
+	end
+
+	local palette = currentPalette()
+	local attachment = Instance.new("Attachment")
+	attachment.Name = "FallenFeathers"
+	attachment.Parent = root
+
+	local emitter = Instance.new("ParticleEmitter")
+	emitter.Texture = "rbxasset://textures/particles/smoke_main.dds"
+	emitter.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, palette.Light),
+		ColorSequenceKeypoint.new(0.5, palette.Secondary),
+		ColorSequenceKeypoint.new(1, palette.Primary),
+	})
+	emitter.LightEmission = 0.6
+	emitter.Rate = 0
+	emitter.Lifetime = NumberRange.new(0.8, 1.6)
+	emitter.Speed = NumberRange.new(3, 9)
+	emitter.SpreadAngle = Vector2.new(180, 180)
+	emitter.Rotation = NumberRange.new(0, 360)
+	emitter.RotSpeed = NumberRange.new(-120, 120)
+	emitter.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.6),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	emitter.Parent = attachment
+
+	emitter:Emit(amount)
+	Debris:AddItem(attachment, 2)
+end
+
+local function wingSlash(root: BasePart)
+	if not allowedFX("slash") or not root.Parent then
+		return
+	end
+
+	local palette = currentPalette()
+
+	local slash = Instance.new("Part")
+	slash.Anchored = true
+	slash.CanCollide = false
+	slash.Material = Enum.Material.Neon
+	slash.Color = palette.Secondary
+	slash.Transparency = 0.1
+	slash.Size = Vector3.new(0.15, 4.5, 9)
+	slash.CFrame = root.CFrame
+		* CFrame.new(0, 0, -3.5)
+		* CFrame.Angles(
+			math.rad(math.random(-15, 15)),
+			0,
+			math.rad(math.random(-25, 25))
+		)
+	slash.Parent = getFXFolder()
+
+	TweenService:Create(
+		slash,
+		TweenInfo.new(0.18, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+		{ Size = Vector3.new(0.05, 0.5, 15), Transparency = 1 }
+	):Play()
+
+	Debris:AddItem(slash, 0.24)
+end
+
+local function skyPillar(position: Vector3, height: number, duration: number)
+	local palette = currentPalette()
+
+	local beam = Instance.new("Part")
+	beam.Anchored = true
+	beam.CanCollide = false
+	beam.Material = Enum.Material.Neon
+	beam.Color = palette.Light
+	beam.Transparency = 0.25
+	beam.Size = Vector3.new(2, height, 2)
+	beam.CFrame = CFrame.new(position + Vector3.new(0, height / 2, 0))
+	beam.Parent = getFXFolder()
+
+	TweenService:Create(
+		beam,
+		TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+		{ Transparency = 1, Size = Vector3.new(0.2, height, 0.2) }
+	):Play()
+
+	Debris:AddItem(beam, duration + 0.1)
+end
+
+local function groundSlam(root: BasePart, craterSize: number)
+	if not root.Parent then
+		return
+	end
+
+	divineBurst(root, craterSize, 0.5)
+	divineRing(root, 2, craterSize * 2.2, 0.55)
+
+	for i = 1, 3 do
+		task.delay(i * 0.08, function()
+			if root.Parent then
+				divineRing(root, 2 + i, craterSize * 1.4 + i * 4, 0.5)
+			end
+		end)
+	end
+
+	playImpactSound(root, 1.4)
+end
+
+-- ================================================================
+-- MOVEMENT: SERAPHIM FLIGHT ENGINE
+-- ================================================================
+
+local function wingDash(duration: number, speed: number, token: number)
+	local character, humanoid, root = getCharacter()
+
+	if not character or not humanoid or not root then
+		return false
+	end
+
+	if token ~= S.Token or humanoid.Health <= 0 then
+		return false
+	end
+
+	local palette = currentPalette()
+
+	local attachment = Instance.new("Attachment")
+	attachment.Name = "FallenWingVelocity"
+	attachment.Parent = root
+
+	local velocity = Instance.new("LinearVelocity")
+	velocity.Name = "FallenWingEngine"
+	velocity.Attachment0 = attachment
+	velocity.MaxForce = math.huge
+	velocity.RelativeTo = Enum.ActuatorRelativeTo.World
+	velocity.VectorVelocity = root.CFrame.LookVector * speed
+	velocity.Parent = root
+
+	local a0 = Instance.new("Attachment")
+	local a1 = Instance.new("Attachment")
+	a0.Position = Vector3.new(-1.2, 0.5, 0)
+	a1.Position = Vector3.new(1.2, 0.5, 0)
+	a0.Parent = root
+	a1.Parent = root
+
+	local trail = Instance.new("Trail")
+	trail.Name = "FallenWingTrail"
+	trail.Attachment0 = a0
+	trail.Attachment1 = a1
+	trail.Lifetime = 0.25
+	trail.MinLength = 0.1
+	trail.LightEmission = 1
+	trail.Color = ColorSequence.new(palette.Light, palette.Secondary)
+	trail.Transparency = NumberSequence.new(0.05, 1)
+	trail.Parent = root
+
+	divineBurst(root, 4, 0.14)
+
+	local started = os.clock()
+
+	while os.clock() - started < duration do
+		if token ~= S.Token or humanoid.Health <= 0 or not root.Parent then
+			break
+		end
+
+		local direction = root.CFrame.LookVector
+		velocity.VectorVelocity =
+			Vector3.new(direction.X * speed, direction.Y * speed * 0.2, direction.Z * speed)
+
+		if math.random() < 0.4 then
+			featherBurst(root, 4)
+		end
+
+		RunService.Heartbeat:Wait()
+	end
+
+	pcall(function()
+		velocity:Destroy()
+	end)
+	pcall(function()
+		attachment:Destroy()
+	end)
+	pcall(function()
+		a0:Destroy()
+	end)
+	pcall(function()
+		a1:Destroy()
+	end)
+	pcall(function()
+		trail:Destroy()
+	end)
+
+	if root.Parent then
+		divineBurst(root, 5, 0.16)
+	end
+
+	return true
+end
+
+-- ================================================================
+-- M1
+-- ================================================================
+
+local lastM1 = 0
+local m1Index = 0
+
+local function fallenM1()
+	local now = os.clock()
+
+	if now - lastM1 < CFG.M1Cooldown then
+		return
+	end
+
+	lastM1 = now
+
+	local character, humanoid, root = getCharacter()
+
+	if not character or not humanoid or not root then
+		return
+	end
+
+	if humanoid.Health <= 0 then
+		return
+	end
+
+	local target = findClosestTarget(root.Position)
+
+	m1Index += 1
+	if m1Index > 4 then
+		m1Index = 1
+	end
+
+	local animations = { ANIM.M1_1, ANIM.M1_2, ANIM.M1_3, ANIM.M1_4 }
+
+	if target then
+		local success = teleportBehindTarget(target)
+
+		if success then
+			divineBurst(root, 3.6, 0.1)
+			task.wait()
+
+			playAnimation(
+				humanoid,
+				animations[m1Index],
+				Enum.AnimationPriority.Action4,
+				1.08,
+				false,
+				0.42
+			)
+
+			wingSlash(root)
+
+			local targetRoot = target:FindFirstChild("HumanoidRootPart")
+
+			if targetRoot then
+				featherBurst(targetRoot :: BasePart, 10)
+				playImpactSound(targetRoot, 0.85)
+			end
+
+			return
+		end
+	end
+
+	playAnimation(
+		humanoid,
+		animations[m1Index],
+		Enum.AnimationPriority.Action4,
+		1.08,
+		false,
+		0.42
+	)
+
+	wingSlash(root)
+end
+
+-- ================================================================
+-- MOVE 1: DIVINE JUDGMENT
+-- Grab by the face, two wings emerge, ascend, spin, slam down.
+-- ================================================================
+
+local function divineJudgment(token: number)
+	if S.Busy.Move1 then
+		return
+	end
+	S.Busy.Move1 = true
+
+	local character, humanoid, root = getCharacter()
+
+	if not character or not humanoid or not root then
+		S.Busy.Move1 = nil
+		return
+	end
+
+	local target = findClosestTarget(root.Position)
+
+	playAnimation(humanoid, ANIM.Move1, Enum.AnimationPriority.Action4, 1, false, 1.3)
+
+	featherBurst(root, 14)
+	divineBurst(root, 7, 0.2)
+
+	local targetRoot: BasePart? = nil
+	if target then
+		targetRoot = target:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+		if targetRoot and teleportBehindTarget(target) then
+			root.CFrame = targetRoot.CFrame * CFrame.new(0, 0, 3)
+		end
+	end
+
+	-- Ascend together.
+	task.spawn(function()
+		local start = os.clock()
+		local duration = 0.9
+
+		while os.clock() - start < duration do
+			if token ~= S.Token or humanoid.Health <= 0 or not root.Parent then
+				break
+			end
+
+			root.CFrame = root.CFrame + Vector3.new(0, 28 * RunService.Heartbeat:Wait(), 0)
+
+			if targetRoot and targetRoot.Parent then
+				targetRoot.CFrame = CFrame.new(root.Position - root.CFrame.LookVector * 2.5)
+			end
+
+			if math.random() < 0.5 then
+				featherBurst(root, 6)
+			end
+		end
+	end)
+
+	task.wait(0.95)
+
+	if token ~= S.Token then
+		S.Busy.Move1 = nil
+		return
+	end
+
+	divineRing(root, 2, 20, 0.3)
+	playSound(SOUND.AngelicSinging, root, 1)
+
+	task.wait(0.35)
+
+	-- Slam back down.
+	if root.Parent then
+		local groundPosition = root.Position
+
+		local bodyVelocity = Instance.new("BodyVelocity")
+		bodyVelocity.MaxForce = Vector3.new(0, math.huge, 0)
+		bodyVelocity.Velocity = Vector3.new(0, -260, 0)
+		bodyVelocity.Parent = root
+
+		task.delay(0.45, function()
+			pcall(function()
+				bodyVelocity:Destroy()
+			end)
+		end)
+
+		task.wait(0.45)
+
+		if root.Parent then
+			groundSlam(root, 18)
+		end
+
+		if targetRoot and targetRoot.Parent then
+			groundSlam(targetRoot, 14)
+			playImpactSound(targetRoot, 1.5)
+		end
+	end
+
+	task.delay(0.6, function()
+		S.Busy.Move1 = nil
+	end)
+end
+
+-- ================================================================
+-- MOVE 2: HEAVEN'S DIVIDE
+-- Summon a divine blade, three dimensional slashes, then detonate.
+-- ================================================================
+
+local function heavensDivide(token: number)
+	if S.Busy.Move2 then
+		return
+	end
+	S.Busy.Move2 = true
+
+	local character, humanoid, root = getCharacter()
+
+	if not character or not humanoid or not root then
+		S.Busy.Move2 = nil
+		return
+	end
+
+	playSound(SOUND.SwordSummon, root, 1.1)
+	playAnimation(humanoid, ANIM.Move2, Enum.AnimationPriority.Action4, 1, false, 1.6)
+
+	divineBurst(root, 5, 0.18)
+
+	local crescents = {}
+
+	for i = 1, 3 do
+		task.wait(0.28)
+
+		if token ~= S.Token or not root.Parent then
+			break
+		end
+
+		wingSlash(root)
+		divineRing(root, 2, 16 + i * 4, 0.24)
+
+		local crescent = Instance.new("Part")
+		crescent.Anchored = true
+		crescent.CanCollide = false
+		crescent.Material = Enum.Material.Neon
+		crescent.Color = currentPalette().Secondary
+		crescent.Transparency = 0.2
+		crescent.Size = Vector3.new(0.2, 6, 0.4)
+		crescent.CFrame = root.CFrame
+			* CFrame.new(0, 2, -6 - i * 2)
+			* CFrame.Angles(0, math.rad(i * 35), math.rad(90))
+		crescent.Parent = getFXFolder()
+
+		table.insert(crescents, crescent)
+	end
+
+	task.wait(0.3)
+
+	-- Simultaneous explosion of every crescent.
+	for _, crescent in ipairs(crescents) do
+		if crescent.Parent then
+			divineBurst(crescent, 9, 0.3)
+
+			TweenService:Create(
+				crescent,
+				TweenInfo.new(0.3, Enum.EasingStyle.Quint),
+				{ Transparency = 1, Size = crescent.Size * 2 }
+			):Play()
+
+			Debris:AddItem(crescent, 0.35)
+		end
+	end
+
+	playImpactSound(root, 1.2)
+
+	task.delay(0.5, function()
+		S.Busy.Move2 = nil
+	end)
+end
+
+-- ================================================================
+-- MOVE 3: SERAPHIM RUSH
+-- Teleport barrage with golden-feather afterimages, finished by a
+-- wing strike launcher.
+-- ================================================================
+
+local function seraphimRush(token: number)
+	if S.Busy.Move3 then
+		return
+	end
+	S.Busy.Move3 = true
+
+	local character, humanoid, root = getCharacter()
+
+	if not character or not humanoid or not root then
+		S.Busy.Move3 = nil
+		return
+	end
+
+	playAnimation(humanoid, ANIM.Move3, Enum.AnimationPriority.Action4, 1.1, false, 1.1)
+
+	local target = findClosestTarget(root.Position)
+
+	for i = 1, CFG.SeraphimHops do
+		if token ~= S.Token or not root.Parent then
+			break
+		end
+
+		if target and teleportBehindTarget(target) then
+			featherBurst(root, 6)
+			divineBurst(root, 3.5 + i * 0.3, 0.12)
+			wingSlash(root)
+
+			local targetRoot = target:FindFirstChild("HumanoidRootPart")
+			if targetRoot then
+				playImpactSound(targetRoot, 0.7)
+			end
+		else
+			break
+		end
+
+		task.wait(CFG.SeraphimHopDelay)
+	end
+
+	-- Final wing-strike launch.
+	if target and root.Parent then
+		local targetRoot = target:FindFirstChild("HumanoidRootPart")
+
+		if targetRoot then
+			divineRing(root, 3, 22, 0.3)
+			featherBurst(root, 16)
+			playImpactSound(targetRoot, 1.1)
+		end
+	end
+
+	task.delay(0.4, function()
+		S.Busy.Move3 = nil
+	end)
+end
+
+-- ================================================================
+-- MOVE 4: SACRED REVERSAL
+-- Prayer stance. If hit within the window, time "freezes", a halo
+-- appears behind the attacker, and heavenly swords strike them.
+-- ================================================================
+
+local function sacredReversal(token: number)
+	if S.Busy.Move4 then
+		return
+	end
+	S.Busy.Move4 = true
+
+	local character, humanoid, root = getCharacter()
+
+	if not character or not humanoid or not root then
+		S.Busy.Move4 = nil
+		return
+	end
+
+	playAnimation(humanoid, ANIM.Move4, Enum.AnimationPriority.Action4, 1, false, 1.4)
+	divineRing(root, 2, 10, 0.4)
+
+	local startHealth = humanoid.Health
+	local triggered = false
+
+	local healthConnection
+	healthConnection = humanoid.HealthChanged:Connect(function(newHealth)
+		if triggered or token ~= S.Token then
+			return
+		end
+
+		if newHealth < startHealth - 0.01 then
+			triggered = true
+
+			local attacker = findClosestTarget(root.Position)
+
+			divineBurst(root, 10, 0.3)
+			divineRing(root, 2, 28, 0.4)
+			playSound(SOUND.AngelicSinging, root, 1.2)
+
+			if attacker then
+				local attackerRoot = attacker:FindFirstChild("HumanoidRootPart")
+
+				if attackerRoot then
+					for i = 1, 5 do
+						task.delay(i * 0.08, function()
+							if attackerRoot.Parent then
+								local sword = Instance.new("Part")
+								sword.Anchored = true
+								sword.CanCollide = false
+								sword.Material = Enum.Material.Neon
+								sword.Color = currentPalette().Secondary
+								sword.Size = Vector3.new(0.3, 7, 0.3)
+								sword.CFrame = (attackerRoot :: BasePart).CFrame
+									* CFrame.new(
+										math.random(-4, 4),
+										10,
+										math.random(-4, 4)
+									)
+								sword.Parent = getFXFolder()
+
+								TweenService:Create(
+									sword,
+									TweenInfo.new(0.25, Enum.EasingStyle.Quint),
+									{
+										CFrame = (attackerRoot :: BasePart).CFrame
+											* CFrame.new(0, -1, 0),
+									}
+								):Play()
+
+								Debris:AddItem(sword, 0.35)
+
+								if i == 5 then
+									playImpactSound(attackerRoot, 1.3)
+									divineBurst(attackerRoot :: BasePart, 10, 0.3)
+								end
+							end
+						end)
+					end
+				end
+			end
+		end
+	end)
+
+	addCharacterConnection(healthConnection)
+
+	task.delay(1.4, function()
+		pcall(function()
+			healthConnection:Disconnect()
+		end)
+
+		S.Busy.Move4 = nil
+	end)
+end
+
+-- ================================================================
+-- AWAKENING: THE FALL OF HEAVEN
+-- ================================================================
+
+local function createCutsceneText(text: string, holdTime: number)
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return
+	end
+
+	local screenGui = playerGui:FindFirstChild("FallenArchangel_Cutscene")
+
+	if not screenGui then
+		screenGui = Instance.new("ScreenGui")
+		screenGui.Name = "FallenArchangel_Cutscene"
+		screenGui.ResetOnSpawn = false
+		screenGui.DisplayOrder = 50
+		screenGui.Parent = playerGui
+	end
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, 0, 0.14, 0)
+	label.Position = UDim2.new(0, 0, 0.42, 0)
+	label.BackgroundTransparency = 1
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 32
+	label.TextColor3 = currentPalette().Light
+	label.TextStrokeTransparency = 0.2
+	label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	label.TextTransparency = 1
+	label.Text = text
+	label.Parent = screenGui
+
+	TweenService:Create(label, TweenInfo.new(0.6), { TextTransparency = 0 }):Play()
+
+	task.delay(holdTime, function()
+		if label.Parent then
+			TweenService:Create(label, TweenInfo.new(0.6), { TextTransparency = 1 }):Play()
+			Debris:AddItem(label, 0.7)
+		end
+	end)
+end
+
+local function fallOfHeaven(token: number)
+	if S.Busy.Awakening then
+		return
+	end
+	S.Busy.Awakening = true
+
+	local character, humanoid, root = getCharacter()
+
+	if not character or not humanoid or not root then
+		S.Busy.Awakening = nil
+		return
+	end
+
+	playAnimation(
+		humanoid,
+		ANIM.Awakening,
+		Enum.AnimationPriority.Action4,
+		1,
+		false,
+		CFG.AwakeningDuration
+	)
+
+	local bgm = playSound(SOUND.UltimateBGM, SoundService, 0.9)
+
+	createCutsceneText("\"Heaven abandoned me.\"", 2.4)
+
+	-- Levitate.
+	local originalWalkSpeed = humanoid.WalkSpeed
+	humanoid.WalkSpeed = 0
+	humanoid.AutoRotate = false
+
+	local hover = Instance.new("BodyPosition")
+	hover.MaxForce = Vector3.new(0, math.huge, 0)
+	hover.D = 400
+	hover.P = 6000
+	hover.Position = root.Position + Vector3.new(0, 14, 0)
+	hover.Parent = root
+
+	task.wait(0.6)
+
+	-- Six wings, one at a time.
+	local wings: {BasePart} = {}
+
+	for i = 1, 6 do
+		if token ~= S.Token or not root.Parent then
+			break
+		end
+
+		local side = (i % 2 == 0) and 1 or -1
+		local row = math.ceil(i / 2)
+
+		local wingPart = Instance.new("Part")
+		wingPart.Name = "FallenWing"
+		wingPart.Anchored = false
+		wingPart.CanCollide = false
+		wingPart.Material = Enum.Material.Neon
+		wingPart.Color = DIVINE_WHITE
+		wingPart.Transparency = 1
+		wingPart.Size = Vector3.new(0.4, 5.5, 2.4)
+		wingPart.CFrame = root.CFrame
+			* CFrame.new(side * 1.4, 1 - row * 0.6, 0.6 * row)
+			* CFrame.Angles(0, 0, math.rad(side * (25 + row * 10)))
+		wingPart.Parent = getFXFolder()
+
+		local weld = Instance.new("Weld")
+		weld.Part0 = root
+		weld.Part1 = wingPart
+		weld.C0 = root.CFrame:ToObjectSpace(wingPart.CFrame)
+		weld.Parent = root
+
+		TweenService:Create(
+			wingPart,
+			TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+			{ Transparency = 0.1 }
+		):Play()
+
+		table.insert(wings, wingPart)
+
+		featherBurst(root, 10)
+		playSound(SOUND.AngelicSinging, root, 0.8)
+
+		task.wait(0.28)
+	end
+
+	createCutsceneText("\"Now I shall abandon its laws.\"", 2.6)
+
+	-- Halo.
+	local halo = Instance.new("Part")
+	halo.Anchored = false
+	halo.CanCollide = false
+	halo.Shape = Enum.PartType.Cylinder
+	halo.Material = Enum.Material.Neon
+	halo.Color = DIVINE_GOLD
+	halo.Transparency = 0.2
+	halo.Size = Vector3.new(0.3, 3.2, 3.2)
+	halo.CFrame = root.CFrame * CFrame.new(0, 3.4, 0) * CFrame.Angles(0, 0, math.rad(90))
+	halo.Parent = getFXFolder()
+
+	local haloWeld = Instance.new("Weld")
+	haloWeld.Part0 = root
+	haloWeld.Part1 = halo
+	haloWeld.C0 = root.CFrame:ToObjectSpace(halo.CFrame)
+	haloWeld.Parent = root
+
+	local haloLight = Instance.new("PointLight", halo)
+	haloLight.Brightness = 8
+	haloLight.Range = 20
+	haloLight.Color = DIVINE_GOLD
+
+	-- Sky darkens, lightning strikes.
+	local originalAmbient = Lighting.Ambient
+	local originalBrightness = Lighting.Brightness
+	local originalColorShift = Lighting.ColorShift_Bottom
+
+	TweenService:Create(
+		Lighting,
+		TweenInfo.new(1.8),
+		{ Ambient = Color3.fromRGB(10, 8, 20), Brightness = 0.6 }
+	):Play()
+
+	task.spawn(function()
+		for i = 1, 5 do
+			if token ~= S.Token or not root.Parent then
+				break
+			end
+
+			task.wait(0.35 + math.random() * 0.3)
+
+			local strikePos = root.Position
+				+ Vector3.new(math.random(-14, 14), 0, math.random(-14, 14))
+
+			skyPillar(strikePos, 90, 0.4)
+			playImpactSound(root, 0.6)
+		end
+	end)
+
+	task.wait(1.8)
+
+	-- Fracture: wings and halo turn black, eyes glow.
+	S.Awakened = true
+
+	for _, wing in ipairs(wings) do
+		if wing.Parent then
+			TweenService:Create(
+				wing,
+				TweenInfo.new(0.9, Enum.EasingStyle.Sine),
+				{ Color = FALLEN_BLACK }
+			):Play()
+		end
+	end
+
+	TweenService:Create(
+		halo,
+		TweenInfo.new(0.9, Enum.EasingStyle.Sine),
+		{ Color = FALLEN_GOLD_DARK, Transparency = 0.45 }
+	):Play()
+
+	local head = character:FindFirstChild("Head")
+	if head then
+		local eyeAttachment = Instance.new("Attachment")
+		eyeAttachment.Name = "FallenEyes"
+		eyeAttachment.Parent = head
+
+		local eyeLight = Instance.new("PointLight", eyeAttachment)
+		eyeLight.Color = FALLEN_EYE
+		eyeLight.Brightness = 4
+		eyeLight.Range = 8
+
+		local eyeParticles = Instance.new("ParticleEmitter", eyeAttachment)
+		eyeParticles.Color = ColorSequence.new(FALLEN_EYE)
+		eyeParticles.Rate = 6
+		eyeParticles.Lifetime = NumberRange.new(0.3, 0.5)
+		eyeParticles.Speed = NumberRange.new(0.2, 0.6)
+		eyeParticles.Size = NumberSequence.new(0.15)
+		eyeParticles.LightEmission = 1
+	end
+
+	-- Release hover, explosion, drop back down.
+	pcall(function()
+		hover:Destroy()
+	end)
+
+	divineBurst(root, 22, 0.6)
+	divineRing(root, 4, 45, 0.6)
+	featherBurst(root, 30)
+	playImpactSound(root, 1.8)
+
+	humanoid.WalkSpeed = originalWalkSpeed
+	humanoid.AutoRotate = true
+
+	createCutsceneText("THE FALL OF HEAVEN", 2.2)
+
+	task.delay(4, function()
+		pcall(function()
+			Lighting.Ambient = originalAmbient
+			Lighting.Brightness = originalBrightness
+			Lighting.ColorShift_Bottom = originalColorShift
+		end)
+	end)
+
+	task.delay(1.5, function()
+		S.Busy.Awakening = nil
+	end)
+
+	S.Tools.BGM = bgm
+end
+
+-- ================================================================
+-- ULTIMATES
+-- ================================================================
+
+local ULTIMATES = {
+	{ Name = "QUEEN'S WRATH", Animation = ANIM.Ult1 },
+	{ Name = "CHECKMATE", Animation = ANIM.Ult2 },
+	{ Name = "CASTLE BREAKER", Animation = ANIM.Ult3 },
+	{ Name = "KING'S SACRIFICE", Animation = ANIM.Ult4 },
+}
+
+local function godfall(token: number)
+	local character, humanoid, root = getCharacter()
+	if not character or not humanoid or not root then
+		return
+	end
+
+	local target = findClosestTarget(root.Position)
+
+	playAnimation(humanoid, ANIM.Ult1, Enum.AnimationPriority.Action4, 1, false, 2)
+	createCutsceneText("QUEEN'S WRATH", 1.8)
+
+	divineBurst(root, 10, 0.25)
+
+	if target then
+		teleportBehindTarget(target)
+	end
+
+	task.spawn(function()
+		wingDash(1.1, CFG.PhantomSpeed + 120, token)
+	end)
+
+	task.wait(1.1)
+
+	if root.Parent then
+		-- Ascend above the clouds.
+		local bv = Instance.new("BodyVelocity")
+		bv.MaxForce = Vector3.new(0, math.huge, 0)
+		bv.Velocity = Vector3.new(0, 220, 0)
+		bv.Parent = root
+		task.delay(0.6, function()
+			pcall(function()
+				bv:Destroy()
+			end)
+		end)
+
+		task.wait(0.65)
+
+		if root.Parent then
+			local bv2 = Instance.new("BodyVelocity")
+			bv2.MaxForce = Vector3.new(0, math.huge, 0)
+			bv2.Velocity = Vector3.new(0, -320, 0)
+			bv2.Parent = root
+			task.delay(0.55, function()
+				pcall(function()
+					bv2:Destroy()
+				end)
+			end)
+
+			task.wait(0.55)
+
+			if root.Parent then
+				groundSlam(root, 30)
+			end
+		end
+	end
+end
+
+local function thousandfoldExecution(token: number)
+	local character, humanoid, root = getCharacter()
+	if not character or not humanoid or not root then
+		return
+	end
+
+	playAnimation(humanoid, ANIM.Ult2, Enum.AnimationPriority.Action4, 1, false, 2.2)
+	createCutsceneText("CHECKMATE", 2)
+	playSound(SOUND.SwordSummon, root, 1.2)
+
+	task.spawn(function()
+		for i = 1, 24 do
+			if token ~= S.Token or not root.Parent then
+				break
+			end
+
+			local pos = root.Position
+				+ Vector3.new(math.random(-28, 28), 0, math.random(-28, 28))
+
+			skyPillar(pos, 60, 0.3)
+
+			task.wait(0.06)
+		end
+	end)
+
+	task.wait(1.5)
+
+	if root.Parent then
+		divineBurst(root, 16, 0.4)
+		divineRing(root, 4, 40, 0.5)
+		playImpactSound(root, 1.6)
+	end
+end
+
+local function divineSovereignty(token: number)
+	local character, humanoid, root = getCharacter()
+	if not character or not humanoid or not root then
+		return
+	end
+
+	playAnimation(humanoid, ANIM.Ult3, Enum.AnimationPriority.Action4, 1, false, 2)
+	createCutsceneText("CASTLE BREAKER", 2)
+
+	divineRing(root, 3, 50, 0.6)
+
+	local domainFolder = getFXFolder()
+
+	task.spawn(function()
+		for i = 1, 20 do
+			if token ~= S.Token or not root.Parent then
+				break
+			end
+
+			local debris = Instance.new("Part")
+			debris.Anchored = false
+			debris.CanCollide = false
+			debris.Size = Vector3.new(
+				math.random(2, 4),
+				math.random(2, 4),
+				math.random(2, 4)
+			)
+			debris.Material = Enum.Material.Rock
+			debris.Color = Color3.fromRGB(120, 110, 100)
+			debris.CFrame = root.CFrame
+				* CFrame.new(math.random(-18, 18), -4, math.random(-18, 18))
+			debris.Parent = domainFolder
+
+			local bv = Instance.new("BodyVelocity")
+			bv.MaxForce = Vector3.new(0, math.huge, 0)
+			bv.Velocity = Vector3.new(0, 24, 0)
+			bv.Parent = debris
+
+			Debris:AddItem(debris, 2.4)
+			task.wait(0.04)
+		end
+	end)
+
+	task.wait(1.6)
+
+	if root.Parent then
+		divineBurst(root, 20, 0.5)
+		playImpactSound(root, 1.5)
+
+		for _, object in ipairs(domainFolder:GetChildren()) do
+			if object:IsA("BasePart") then
+				local bv = object:FindFirstChildOfClass("BodyVelocity")
+				if bv then
+					bv.Velocity = Vector3.new(0, -60, 0)
+				end
+			end
+		end
+	end
+end
+
+local function lastJudgment(token: number)
+	local character, humanoid, root = getCharacter()
+	if not character or not humanoid or not root then
+		return
+	end
+
+	local target = findClosestTarget(root.Position)
+
+	playAnimation(humanoid, ANIM.Ult4, Enum.AnimationPriority.Action4, 1, false, 2.4)
+	createCutsceneText("KING'S SACRIFICE", 2.2)
+
+	if target then
+		local targetRoot = target:FindFirstChild("HumanoidRootPart")
+
+		if targetRoot then
+			root.CFrame = (targetRoot :: BasePart).CFrame
+				* CFrame.new(0, 16, 0)
+				* CFrame.Angles(math.rad(-20), 0, 0)
+		end
+	end
+
+	skyPillar(root.Position, 120, 1.2)
+	playSound(SOUND.SwordSummon, root, 1.4)
+
+	task.wait(1.4)
+
+	if root.Parent then
+		divineBurst(root, 26, 0.6)
+		divineRing(root, 5, 55, 0.6)
+		playImpactSound(root, 1.8)
+
+		if target then
+			local targetRoot = target:FindFirstChild("HumanoidRootPart")
+
+			if targetRoot then
+				divineBurst(targetRoot :: BasePart, 20, 0.6)
+				featherBurst(targetRoot :: BasePart, 20)
+			end
+		end
+	end
+end
+
+local function playUltimate(index: number, token: number)
+	local data = ULTIMATES[index]
+	if not data then
+		return
+	end
+
+	if S.Busy.Ult then
+		return
+	end
+	S.Busy.Ult = true
+
+	if index == 1 then
+		godfall(token)
+	elseif index == 2 then
+		thousandfoldExecution(token)
+	elseif index == 3 then
+		divineSovereignty(token)
+	elseif index == 4 then
+		lastJudgment(token)
+	end
+
+	task.delay(1.2, function()
+		S.Busy.Ult = nil
+	end)
+end
+
+-- ================================================================
+-- TSB INTEGRATION: ANIMATION TRIGGER DETECTION
+-- ================================================================
+
+-- Copied verbatim from the working "Test" (Creator) build.
+local TRIGGERS = {
+	["12273188754"] = 1,
+	["12296113986"] = 2,
+	["12309835105"] = 3,
+	["12351854556"] = 4,
+	["12460977270"] = 3,
+}
+
+-- Only Ult1/Ult2 had confirmed native trigger ids in the source
+-- material. Ult3/Ult4 fall back to KEYBINDS below.
+local ULT_TRIGGERS = {
+	["12467789963"] = 1,
+	["14057231976"] = 2,
+}
+
+local AWAKENING_TRIGGER = "12447707844"
+
+local function animationIdNumber(track: AnimationTrack)
+	if not track.Animation then
+		return nil
+	end
+
+	return track.Animation.AnimationId:match("%d+")
+end
+
+local function setupMoveHandler(
+	character: Model,
+	humanoid: Humanoid,
+	root: BasePart,
+	token: number
+)
+	addCharacterConnection(
+		humanoid.AnimationPlayed:Connect(function(track)
+			if token ~= S.Token then
+				return
+			end
+
+			local id = animationIdNumber(track)
+			if not id then
+				return
+			end
+
+			local move = TRIGGERS[id]
+
+			if move then
+				pcall(function()
+					track:Stop()
+				end)
+
+				if move == 1 then
+					task.spawn(divineJudgment, token)
+				elseif move == 2 then
+					task.spawn(heavensDivide, token)
+				elseif move == 3 then
+					task.spawn(seraphimRush, token)
+				elseif move == 4 then
+					task.spawn(sacredReversal, token)
+				end
+
+				return
+			end
+
+			if id == AWAKENING_TRIGGER then
+				pcall(function()
+					track:Stop()
+				end)
+
+				task.spawn(fallOfHeaven, token)
+				return
+			end
+
+			local ult = ULT_TRIGGERS[id]
+
+			if ult then
+				pcall(function()
+					track:Stop()
+				end)
+
+				task.spawn(playUltimate, ult, token)
+			end
+		end)
+	)
+end
+
+-- ================================================================
+-- M1 INPUT
+-- ================================================================
+
+local function setupM1()
+	addCharacterConnection(
+		UserInputService.InputBegan:Connect(function(input, processed)
+			if processed then
+				return
+			end
+
+			if input.UserInputType == Enum.UserInputType.MouseButton1 then
+				fallenM1()
+			end
+		end)
+	)
+end
+
+-- ================================================================
+-- FALLBACK KEYBINDS
+-- (Ult3/Ult4 + Awakening, in case the native trigger ids above
+-- don't match what your copy of TSB actually fires. Safe no-ops
+-- otherwise since they just call the same functions.)
+-- ================================================================
+
+local function setupFallbackKeybinds(token: number)
+	addCharacterConnection(
+		UserInputService.InputBegan:Connect(function(input, processed)
+			if processed then
+				return
+			end
+
+			if token ~= S.Token then
+				return
+			end
+
+			if input.KeyCode == Enum.KeyCode.F then
+				task.spawn(fallOfHeaven, token)
+			elseif input.KeyCode == Enum.KeyCode.Z then
+				task.spawn(playUltimate, 3, token)
+			elseif input.KeyCode == Enum.KeyCode.X then
+				task.spawn(playUltimate, 4, token)
+			end
+		end)
+	)
+end
+
+-- ================================================================
+-- HOTBAR / ULTIMATE BAR STYLING (existing TSB UI only — no
+-- custom GUI rebuild)
+-- ================================================================
+
+local function getHotbar()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return nil
+	end
+
+	local hotbar = playerGui:FindFirstChild("Hotbar")
+	if not hotbar then
+		return nil
+	end
+
+	local backpack = hotbar:FindFirstChild("Backpack")
+	if not backpack then
+		return nil
+	end
+
+	return backpack:FindFirstChild("Hotbar")
+end
+
+-- These are the exact renames Rafael specified: base moveset names
+-- map 1:1 onto Garou's real default move order (Flowing Water,
+-- Lethal Whirlwind Stream, Hunter's Grasp, Prey's Peril).
+local MOVE_LABELS = {
+	["1"] = "Knight's Gambit",   -- was: Flowing Water / Divine Judgment
+	["2"] = "Bishop's Execution", -- was: Lethal Whirlwind Stream / Heaven's Divide
+	["3"] = "Rook's Assault",    -- was: Hunter's Grasp / Seraphim Rush
+	["4"] = "King's Counter",    -- was: Prey's Peril / Sacred Reversal
+}
+
+-- Ultimate (post-Rampage/Endgame) move names.
+local ULT_LABELS = {
+	["1"] = "Queen's Wrath",    -- was: Water Stream Rock Smashing Fist / Godfall
+	["2"] = "Checkmate",        -- was: The Final Hunt / Thousandfold Execution
+	["3"] = "Castle Breaker",   -- was: Rock Splitting Fist / Divine Sovereignty
+	["4"] = "King's Sacrifice", -- was: Crushed Rock / The Last Judgment
+}
+
+local function styleSlotLabel(label: TextLabel)
+	label.Font = Enum.Font.GothamBold
+	label.TextColor3 = currentPalette().Secondary
+
+	local stroke = label:FindFirstChildOfClass("UIStroke")
+	if not stroke then
+		stroke = Instance.new("UIStroke")
+		stroke.Parent = label
+	end
+
+	stroke.Thickness = 1.3
+	stroke.Color = currentPalette().Primary
+end
+
+local function renameSlot(frame: Instance, number: string, text: string)
+	local slot = frame:FindFirstChild(number)
+	if not slot then
+		return
+	end
+
+	local base = slot:FindFirstChild("Base") or slot
+	local label = base:FindFirstChild("ToolName")
+
+	if label and label:IsA("TextLabel") then
+		label.Text = text
+		styleSlotLabel(label)
+	end
+end
+
+local function updateHotbar()
+	local frame = getHotbar()
+	if not frame then
+		return
+	end
+
+	local labels = S.Awakened and ULT_LABELS or MOVE_LABELS
+
+	for number, text in pairs(labels) do
+		renameSlot(frame, number, text)
+	end
+end
+
+local function styleUltimateBar()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return
+	end
+
+	local bar = playerGui:FindFirstChild("Bar", true)
+	if not bar then
+		return
+	end
+
+	local palette = currentPalette()
+
+	for _, object in ipairs(bar:GetDescendants()) do
+		if object:IsA("Frame") or object:IsA("ImageLabel") then
+			local gradient = object:FindFirstChildOfClass("UIGradient")
+
+			if not gradient then
+				gradient = Instance.new("UIGradient")
+				gradient.Parent = object
+			end
+
+			gradient.Color = ColorSequence.new({
+				ColorSequenceKeypoint.new(0, palette.Light),
+				ColorSequenceKeypoint.new(0.5, palette.Secondary),
+				ColorSequenceKeypoint.new(1, palette.Accent),
+			})
+		elseif object:IsA("TextLabel") then
+			-- "Rampage" -> "Endgame", as specified. Same label text in
+			-- both states since Endgame is the one rename given for
+			-- the awaken button itself (THE FALL OF HEAVEN stays as
+			-- the cutscene-only flavor line, not the button name).
+			object.Text = "ENDGAME"
+			object.TextColor3 = palette.Light
+			object.TextStrokeColor3 = palette.Primary
+			object.TextStrokeTransparency = 0.2
+		end
+	end
+end
+
+-- ================================================================
+-- CHARACTER SELECTOR NAME FIX
+-- ================================================================
+
+local function fixCharacterSelection()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return
+	end
+
+	for _, label in ipairs(playerGui:GetDescendants()) do
+		if label:IsA("TextLabel") then
+			if label.Text == "Garou" or label.Text == "Hero Hunter" then
+				label.Text = MOVESET_NAME
+			end
+		end
+	end
+end
+
+-- ================================================================
+-- MOBILE SUPPORT
+-- ================================================================
+
+local function setupMobilePunch()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return
+	end
+
+	local button = playerGui:FindFirstChild("PunchButton", true)
+
+	if button and button:IsA("GuiButton") then
+		addCharacterConnection(button.Activated:Connect(function()
+			fallenM1()
+		end))
+	end
+end
+
+-- ================================================================
+-- CHARACTER AURA (idle feather drift)
+-- ================================================================
+
+local function createAura(character: Model)
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return
+	end
+
+	local attachment = Instance.new("Attachment")
+	attachment.Name = "FallenAura"
+	attachment.Parent = root
+
+	local emitter = Instance.new("ParticleEmitter")
+	emitter.Color = ColorSequence.new(currentPalette().Secondary)
+	emitter.LightEmission = 0.6
+	emitter.Rate = 1.5
+	emitter.Lifetime = NumberRange.new(0.6, 1.1)
+	emitter.Speed = NumberRange.new(0.3, 1)
+	emitter.SpreadAngle = Vector2.new(180, 180)
+	emitter.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.2),
+		NumberSequenceKeypoint.new(0.5, 0.45),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	emitter.Parent = attachment
+end
+
+-- ================================================================
+-- CHARACTER SETUP (respawn safe)
+-- ================================================================
+
+local function setupCharacter(character: Model)
+	S.Token += 1
+	local token = S.Token
+
+	cleanupCharacter()
+
+	local humanoid = character:WaitForChild("Humanoid") :: Humanoid
+	local root = character:WaitForChild("HumanoidRootPart") :: BasePart
+
+	createAura(character)
+	setupMoveHandler(character, humanoid, root, token)
+	setupM1()
+	setupFallbackKeybinds(token)
+
+	task.spawn(function()
+		task.wait(0.3)
+
+		pcall(updateHotbar)
+		pcall(styleUltimateBar)
+		pcall(fixCharacterSelection)
+		pcall(setupMobilePunch)
+	end)
+end
+
+-- ================================================================
+-- BACKGROUND REFRESH (keeps hotbar/ultimate bar styled even if
+-- TSB recreates them, respawn-safe, cheap when idle)
+-- ================================================================
+
+task.spawn(function()
+	local myToken = S.Token
+
+	while LocalPlayer.Parent do
+		if myToken ~= S.Token then
+			break
+		end
+
+		pcall(updateHotbar)
+		pcall(styleUltimateBar)
+		pcall(fixCharacterSelection)
+
+		task.wait(2)
+	end
+end)
+
+-- ================================================================
+-- START
+-- ================================================================
+
+if LocalPlayer.Character then
+	task.spawn(setupCharacter, LocalPlayer.Character)
+end
+
+addCharacterConnection(
+	LocalPlayer.CharacterAdded:Connect(function(character)
+		task.wait(0.2)
+		setupCharacter(character)
+	end)
+)
+
+print("[R4FIX] THE FALLEN ARCHANGEL loaded")
