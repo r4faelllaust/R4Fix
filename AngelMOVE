@@ -90,6 +90,7 @@ GEN.R4FixFallenArchangel = {
 		Flight = false,
 		FlingAura = false,
 		ReducedVFX = false,
+		Theme = "Angel", -- "Angel" or "Chess" — switchable live from the settings panel
 	},
 }
 
@@ -720,6 +721,40 @@ local function groundSlam(root: BasePart, craterSize: number)
 	playImpactSound(root, 1.4)
 end
 
+local function radiantSparkleTrail(root: BasePart, duration: number)
+	if not root.Parent then
+		return
+	end
+
+	local palette = currentPalette()
+	local attachment = Instance.new("Attachment")
+	attachment.Name = "FallenSparkleAttachment"
+	attachment.Parent = root
+
+	local emitter = Instance.new("ParticleEmitter")
+	emitter.Texture = "rbxasset://textures/particles/sparkles_main.dds"
+	emitter.Color = ColorSequence.new(palette.Light, palette.Secondary)
+	emitter.Lifetime = NumberRange.new(0.3, 0.6)
+	emitter.Rate = 60
+	emitter.Speed = NumberRange.new(2, 6)
+	emitter.SpreadAngle = Vector2.new(180, 180)
+	emitter.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 1.2),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	emitter.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.1),
+		NumberSequenceKeypoint.new(1, 1),
+	})
+	emitter.Parent = attachment
+
+	task.delay(duration, function()
+		emitter.Enabled = false
+	end)
+
+	Debris:AddItem(attachment, duration + 1)
+end
+
 -- ================================================================
 -- MOVEMENT: SERAPHIM FLIGHT ENGINE
 -- ================================================================
@@ -811,6 +846,97 @@ local function wingDash(duration: number, speed: number, token: number)
 end
 
 -- ================================================================
+-- PROCEDURAL COMBAT POSES ("own animations", the honest way)
+-- Real uploaded AnimationId assets need Studio's Animation Editor +
+-- Publish, which only runs on your machine, not from here. Instead
+-- this drives Motor6D joints directly for a quick windup/strike/
+-- recover pose on top of whatever TSB's own animation is doing, so
+-- every move gets a little extra flourish that is actually mine
+-- rather than a guessed-at asset ID. Named for the R6 rig (TSB's
+-- base uses R6 joint names), skips silently on anything else.
+-- ================================================================
+
+local function findCharacterMotor6D(character: Model, name: string): Motor6D?
+	for _, descendant in ipairs(character:GetDescendants()) do
+		if descendant:IsA("Motor6D") and descendant.Name == name then
+			return descendant
+		end
+	end
+	return nil
+end
+
+type PoseStep = {
+	motor: string,
+	angles: Vector3, -- degrees: x, y, z
+	time: number,
+	easing: Enum.EasingStyle?,
+}
+
+local COMBO_POSES: {[string]: {PoseStep}} = {
+	Move1 = {
+		{ motor = "RightShoulder", angles = Vector3.new(-70, 0, -10), time = 0.14, easing = Enum.EasingStyle.Back },
+		{ motor = "LeftShoulder", angles = Vector3.new(-20, 0, 10), time = 0.14 },
+	},
+	Move2 = {
+		{ motor = "RightShoulder", angles = Vector3.new(-110, -25, 0), time = 0.12, easing = Enum.EasingStyle.Back },
+		{ motor = "LeftShoulder", angles = Vector3.new(-40, 30, 0), time = 0.12 },
+		{ motor = "Neck", angles = Vector3.new(-10, 0, 0), time = 0.12 },
+	},
+	Move3 = {
+		{ motor = "RightHip", angles = Vector3.new(-35, 0, 0), time = 0.1, easing = Enum.EasingStyle.Quad },
+		{ motor = "LeftHip", angles = Vector3.new(15, 0, 0), time = 0.1 },
+		{ motor = "RightShoulder", angles = Vector3.new(-45, 0, -15), time = 0.1 },
+	},
+	Move4 = {
+		{ motor = "LeftShoulder", angles = Vector3.new(-90, 0, 20), time = 0.14, easing = Enum.EasingStyle.Back },
+		{ motor = "RightShoulder", angles = Vector3.new(-30, 0, -10), time = 0.14 },
+	},
+	M1 = {
+		{ motor = "RightShoulder", angles = Vector3.new(-55, 0, 0), time = 0.08 },
+	},
+	Awakening = {
+		{ motor = "RightShoulder", angles = Vector3.new(-160, 0, -30), time = 0.3, easing = Enum.EasingStyle.Back },
+		{ motor = "LeftShoulder", angles = Vector3.new(-160, 0, 30), time = 0.3, easing = Enum.EasingStyle.Back },
+		{ motor = "Neck", angles = Vector3.new(-20, 0, 0), time = 0.3 },
+	},
+}
+
+local function playComboPose(character: Model?, poseName: string, recoverAfter: number?)
+	if not character then
+		return
+	end
+
+	local steps = COMBO_POSES[poseName]
+	if not steps then
+		return
+	end
+
+	local bases: {[string]: CFrame} = {}
+
+	for _, step in ipairs(steps) do
+		local motor = findCharacterMotor6D(character, step.motor)
+		if motor then
+			bases[step.motor] = bases[step.motor] or motor.C0
+			local target = motor.C0 * CFrame.Angles(
+				math.rad(step.angles.X),
+				math.rad(step.angles.Y),
+				math.rad(step.angles.Z)
+			)
+			TweenService:Create(motor, TweenInfo.new(step.time, step.easing or Enum.EasingStyle.Quad), { C0 = target }):Play()
+		end
+	end
+
+	task.delay(recoverAfter or 0.4, function()
+		for motorName, baseC0 in pairs(bases) do
+			local motor = findCharacterMotor6D(character, motorName)
+			if motor and motor.Parent then
+				TweenService:Create(motor, TweenInfo.new(0.25, Enum.EasingStyle.Sine), { C0 = baseC0 }):Play()
+			end
+		end
+	end)
+end
+
+-- ================================================================
 -- M1
 -- ================================================================
 
@@ -862,6 +988,7 @@ local function fallenM1()
 			)
 
 			wingSlash(root)
+			playComboPose(character, "M1", 0.25)
 
 			local targetRoot = target:FindFirstChild("HumanoidRootPart")
 
@@ -907,6 +1034,8 @@ local function divineJudgment(token: number)
 	local target = findClosestTarget(root.Position)
 
 	playAnimation(humanoid, ANIM.Move1, Enum.AnimationPriority.Action4, 1, false, 1.3)
+	playComboPose(character, "Move1", 0.5)
+	radiantSparkleTrail(root, 0.9)
 
 	featherBurst(root, 14)
 	divineBurst(root, 7, 0.2)
@@ -1006,6 +1135,7 @@ local function heavensDivide(token: number)
 
 	playSound(SOUND.SwordSummon, root, 1.1)
 	playAnimation(humanoid, ANIM.Move2, Enum.AnimationPriority.Action4, 1, false, 1.6)
+	playComboPose(character, "Move2", 0.6)
 
 	divineBurst(root, 5, 0.18)
 
@@ -1080,6 +1210,8 @@ local function seraphimRush(token: number)
 	end
 
 	playAnimation(humanoid, ANIM.Move3, Enum.AnimationPriority.Action4, 1.1, false, 1.1)
+	playComboPose(character, "Move3", 0.45)
+	radiantSparkleTrail(root, 0.8)
 
 	local target = findClosestTarget(root.Position)
 
@@ -1092,6 +1224,7 @@ local function seraphimRush(token: number)
 			featherBurst(root, 6)
 			divineBurst(root, 3.5 + i * 0.3, 0.12)
 			wingSlash(root)
+			playComboPose(character, "M1", 0.25)
 
 			local targetRoot = target:FindFirstChild("HumanoidRootPart")
 			if targetRoot then
@@ -1140,6 +1273,7 @@ local function sacredReversal(token: number)
 	end
 
 	playAnimation(humanoid, ANIM.Move4, Enum.AnimationPriority.Action4, 1, false, 1.4)
+	playComboPose(character, "Move4", 0.5)
 	divineRing(root, 2, 10, 0.4)
 
 	local startHealth = humanoid.Health
@@ -1279,6 +1413,7 @@ local function fallOfHeaven(token: number)
 		false,
 		CFG.AwakeningDuration
 	)
+	playComboPose(character, "Awakening", 1.2)
 
 	local bgm = playSound(SOUND.UltimateBGM, SoundService, 0.9)
 
@@ -1466,6 +1601,64 @@ local function fallOfHeaven(token: number)
 end
 
 -- ================================================================
+-- NAMING THEMES
+-- Pick Chess or Angel live from the settings panel instead of
+-- committing to one for good. Base moveset names map 1:1 onto
+-- Garou's real default move order (Flowing Water, Lethal Whirlwind
+-- Stream, Hunter's Grasp, Prey's Peril). Declared here, before the
+-- ultimates below, because they need to be valid upvalues for
+-- themedUltName() calls inside godfall/checkmate/etc. — a local
+-- declared further down the file is NOT visible to code above it.
+-- ================================================================
+
+local THEME_MOVE_LABELS = {
+	Chess = {
+		["1"] = "Knight's Gambit",
+		["2"] = "Bishop's Execution",
+		["3"] = "Rook's Assault",
+		["4"] = "King's Counter",
+	},
+	Angel = {
+		["1"] = "Divine Judgment",
+		["2"] = "Heaven's Divide",
+		["3"] = "Seraphim Rush",
+		["4"] = "Sacred Reversal",
+	},
+}
+
+local THEME_ULT_LABELS = {
+	Chess = {
+		["1"] = "Queen's Wrath",
+		["2"] = "Checkmate",
+		["3"] = "Castle Breaker",
+		["4"] = "King's Sacrifice",
+	},
+	Angel = {
+		["1"] = "Godfall",
+		["2"] = "Thousandfold Execution",
+		["3"] = "Divine Sovereignty",
+		["4"] = "The Last Judgment",
+	},
+}
+
+local THEME_ENDGAME_LABEL = {
+	Chess = "ENDGAME",
+	Angel = "THE FALL OF HEAVEN",
+}
+
+local function currentMoveLabels()
+	return THEME_MOVE_LABELS[S.Settings.Theme] or THEME_MOVE_LABELS.Angel
+end
+
+local function currentUltLabels()
+	return THEME_ULT_LABELS[S.Settings.Theme] or THEME_ULT_LABELS.Angel
+end
+
+local function themedUltName(slot: string): string
+	return currentUltLabels()[slot] or slot
+end
+
+-- ================================================================
 -- ULTIMATES
 -- ================================================================
 
@@ -1485,7 +1678,9 @@ local function godfall(token: number)
 	local target = findClosestTarget(root.Position)
 
 	playAnimation(humanoid, ANIM.Ult1, Enum.AnimationPriority.Action4, 1, false, 2)
-	createCutsceneText("QUEEN'S WRATH", 1.8)
+	playComboPose(character, "Awakening", 1.6)
+	radiantSparkleTrail(root, 2)
+	createCutsceneText(string.upper(themedUltName("1")), 1.8)
 
 	divineBurst(root, 10, 0.25)
 
@@ -1540,7 +1735,8 @@ local function thousandfoldExecution(token: number)
 	end
 
 	playAnimation(humanoid, ANIM.Ult2, Enum.AnimationPriority.Action4, 1, false, 2.2)
-	createCutsceneText("CHECKMATE", 2)
+	playComboPose(character, "Awakening", 1.8)
+	createCutsceneText(string.upper(themedUltName("2")), 2)
 	playSound(SOUND.SwordSummon, root, 1.2)
 
 	task.spawn(function()
@@ -1574,7 +1770,8 @@ local function divineSovereignty(token: number)
 	end
 
 	playAnimation(humanoid, ANIM.Ult3, Enum.AnimationPriority.Action4, 1, false, 2)
-	createCutsceneText("CASTLE BREAKER", 2)
+	playComboPose(character, "Awakening", 1.6)
+	createCutsceneText(string.upper(themedUltName("3")), 2)
 
 	divineRing(root, 3, 50, 0.6)
 
@@ -1636,7 +1833,9 @@ local function lastJudgment(token: number)
 	local target = findClosestTarget(root.Position)
 
 	playAnimation(humanoid, ANIM.Ult4, Enum.AnimationPriority.Action4, 1, false, 2.4)
-	createCutsceneText("KING'S SACRIFICE", 2.2)
+	playComboPose(character, "Awakening", 1.9)
+	radiantSparkleTrail(root, 2.2)
+	createCutsceneText(string.upper(themedUltName("4")), 2.2)
 
 	if target then
 		local targetRoot = target:FindFirstChild("HumanoidRootPart")
@@ -1855,23 +2054,12 @@ local function getHotbar()
 	return backpack:FindFirstChild("Hotbar")
 end
 
--- These are the exact renames Rafael specified: base moveset names
--- map 1:1 onto Garou's real default move order (Flowing Water,
--- Lethal Whirlwind Stream, Hunter's Grasp, Prey's Peril).
-local MOVE_LABELS = {
-	["1"] = "Knight's Gambit",   -- was: Flowing Water / Divine Judgment
-	["2"] = "Bishop's Execution", -- was: Lethal Whirlwind Stream / Heaven's Divide
-	["3"] = "Rook's Assault",    -- was: Hunter's Grasp / Seraphim Rush
-	["4"] = "King's Counter",    -- was: Prey's Peril / Sacred Reversal
-}
-
--- Ultimate (post-Rampage/Endgame) move names.
-local ULT_LABELS = {
-	["1"] = "Queen's Wrath",    -- was: Water Stream Rock Smashing Fist / Godfall
-	["2"] = "Checkmate",        -- was: The Final Hunt / Thousandfold Execution
-	["3"] = "Castle Breaker",   -- was: Rock Splitting Fist / Divine Sovereignty
-	["4"] = "King's Sacrifice", -- was: Crushed Rock / The Last Judgment
-}
+-- NOTE: the theme tables (THEME_MOVE_LABELS etc.) live further up
+-- the file now, right before the ULTIMATES section — they need to
+-- be defined before godfall/checkmate/etc. use themedUltName(), and
+-- a `local` declared down here would NOT be a valid upvalue for
+-- code written earlier in the file (same mistake as the
+-- cleanupCharacter/disableFlight ordering bug from before).
 
 local function styleSlotLabel(label: TextLabel)
 	label.Font = Enum.Font.GothamBold
@@ -1908,7 +2096,7 @@ local function updateHotbar()
 		return
 	end
 
-	local labels = S.Awakened and ULT_LABELS or MOVE_LABELS
+	local labels = S.Awakened and currentUltLabels() or currentMoveLabels()
 
 	for number, text in pairs(labels) do
 		renameSlot(frame, number, text)
@@ -1943,11 +2131,9 @@ local function styleUltimateBar()
 				ColorSequenceKeypoint.new(1, palette.Accent),
 			})
 		elseif object:IsA("TextLabel") then
-			-- "Rampage" -> "Endgame", as specified. Same label text in
-			-- both states since Endgame is the one rename given for
-			-- the awaken button itself (THE FALL OF HEAVEN stays as
-			-- the cutscene-only flavor line, not the button name).
-			object.Text = "ENDGAME"
+			-- Chess theme: "Rampage" -> "Endgame". Angel theme keeps
+			-- the awakening's own flavor name on the button instead.
+			object.Text = THEME_ENDGAME_LABEL[S.Settings.Theme] or THEME_ENDGAME_LABEL.Angel
 			object.TextColor3 = palette.Light
 			object.TextStrokeColor3 = palette.Primary
 			object.TextStrokeTransparency = 0.2
@@ -1970,13 +2156,53 @@ end
 local CHAR_TAB_ICON = "rbxassetid://6877232662"
 local hookedCharLabels: {[TextLabel]: boolean} = {}
 
-local function styleCharacterIcon(parent: Instance)
-	for _, sibling in ipairs(parent:GetChildren()) do
-		if sibling:IsA("ImageLabel") or sibling:IsA("ImageButton") then
-			pcall(function()
-				(sibling :: any).Image = CHAR_TAB_ICON
-			end)
+-- FIXED: the old version only checked direct siblings of the name
+-- label, which is often too narrow — the actual icon/portrait
+-- element is frequently a level or two further up the tree. This
+-- walks up a couple of ancestors first, then searches every
+-- descendant from there, and — since TSB's real selection-screen
+-- hierarchy is unverified from here — falls back to placing a small
+-- icon of our own next to the name if nothing image-like turns up
+-- at all, so something always shows instead of silently nothing.
+local function findNearbyImageInstances(label: TextLabel): {Instance}
+	local found: {Instance} = {}
+
+	local searchRoot: Instance? = label.Parent
+	for _ = 1, 2 do
+		if searchRoot and searchRoot.Parent then
+			searchRoot = searchRoot.Parent
 		end
+	end
+
+	if searchRoot then
+		for _, descendant in ipairs(searchRoot:GetDescendants()) do
+			if descendant:IsA("ImageLabel") or descendant:IsA("ImageButton") then
+				table.insert(found, descendant)
+			end
+		end
+	end
+
+	return found
+end
+
+local function styleCharacterIcon(label: TextLabel)
+	local images = findNearbyImageInstances(label)
+
+	for _, image in ipairs(images) do
+		pcall(function()
+			(image :: any).Image = CHAR_TAB_ICON
+		end)
+	end
+
+	if #images == 0 and label.Parent and not label.Parent:FindFirstChild("FallenArchangel_TabIcon") then
+		local fallbackIcon = Instance.new("ImageLabel")
+		fallbackIcon.Name = "FallenArchangel_TabIcon"
+		fallbackIcon.BackgroundTransparency = 1
+		fallbackIcon.Image = CHAR_TAB_ICON
+		fallbackIcon.Size = UDim2.new(0, 28, 0, 28)
+		fallbackIcon.Position = UDim2.new(0, -34, 0.5, -14)
+		fallbackIcon.ZIndex = 5
+		fallbackIcon.Parent = label.Parent
 	end
 end
 
@@ -1993,10 +2219,7 @@ local function hookCharacterLabel(label: TextLabel)
 	end
 
 	apply()
-
-	if label.Parent then
-		styleCharacterIcon(label.Parent)
-	end
+	pcall(styleCharacterIcon, label)
 
 	-- Re-apply instantly if the game resets the text back, instead
 	-- of waiting on the next poll.
@@ -2340,16 +2563,16 @@ end
 
 local flingRingPart: BasePart? = nil
 local flingSpinConnection: RBXScriptConnection? = nil
-local flingTouchConnection: RBXScriptConnection? = nil
+local flingPollConnection: RBXScriptConnection? = nil
 
 local function disableFlingAura()
 	if flingSpinConnection then
 		flingSpinConnection:Disconnect()
 		flingSpinConnection = nil
 	end
-	if flingTouchConnection then
-		flingTouchConnection:Disconnect()
-		flingTouchConnection = nil
+	if flingPollConnection then
+		flingPollConnection:Disconnect()
+		flingPollConnection = nil
 	end
 	if flingRingPart then
 		pcall(function()
@@ -2360,6 +2583,13 @@ local function disableFlingAura()
 	S.Settings.FlingAura = false
 end
 
+-- FIXED: the old version relied on `.Touched`, which is unreliable
+-- for a thin, CanCollide-false part that's welded to a moving
+-- player and spinning fast — another player can clip straight
+-- through the gap between two physics steps and the event never
+-- fires at all. This version actively checks who's overlapping the
+-- ring every single frame (Workspace:GetPartsInPart) instead, which
+-- doesn't depend on a collision event landing at the right instant.
 local function enableFlingAura()
 	disableFlingAura()
 
@@ -2375,18 +2605,19 @@ local function enableFlingAura()
 	ring.Shape = Enum.PartType.Cylinder
 	ring.Material = Enum.Material.Neon
 	ring.Color = palette.Secondary
-	ring.Transparency = 0.2
-	ring.Size = Vector3.new(0.6, 9, 9)
+	ring.Transparency = 0.25
+	ring.Size = Vector3.new(0.5, 6, 6) -- smaller, as asked (was 9x9)
 	ring.Anchored = false
 	ring.CanCollide = false
+	ring.CanQuery = true
 	ring.Massless = true
 	ring.CFrame = root.CFrame * CFrame.Angles(0, 0, math.rad(90))
 	ring.Parent = getFXFolder()
 
 	local light = Instance.new("PointLight", ring)
 	light.Color = palette.Light
-	light.Brightness = 5
-	light.Range = 16
+	light.Brightness = 4
+	light.Range = 10 -- smaller glow too
 
 	local weld = Instance.new("Weld")
 	weld.Part0 = root
@@ -2395,6 +2626,7 @@ local function enableFlingAura()
 	weld.Parent = root
 
 	flingRingPart = ring
+	S.Settings.FlingAura = true -- was never actually set true before; the GUI button worked anyway since it tracks its own state, but anything reading this flag directly would've seen it stuck "off"
 
 	flingSpinConnection = RunService.Heartbeat:Connect(function(dt)
 		if not ring.Parent then
@@ -2404,42 +2636,62 @@ local function enableFlingAura()
 		weld.C0 = weld.C0 * CFrame.Angles(0, math.rad(360 * dt), 0)
 	end)
 
+	local overlapParams = OverlapParams.new()
+	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+	overlapParams.FilterDescendantsInstances = { character }
+
 	local lastFlingTime: {[Model]: number} = {}
 
-	flingTouchConnection = ring.Touched:Connect(function(hit)
-		local hitCharacter = hit.Parent
-		if not hitCharacter or hitCharacter == character then
+	flingPollConnection = RunService.Heartbeat:Connect(function()
+		if not ring.Parent or not root.Parent then
+			disableFlingAura()
 			return
 		end
 
-		local otherHumanoid = hitCharacter:FindFirstChildOfClass("Humanoid")
-		local otherRoot = hitCharacter:FindFirstChild("HumanoidRootPart") :: BasePart?
+		local ok, overlapping = pcall(function()
+			return Workspace:GetPartsInPart(ring, overlapParams)
+		end)
 
-		if not otherHumanoid or not otherRoot or otherHumanoid.Health <= 0 then
+		if not ok or not overlapping then
 			return
 		end
 
-		local now = os.clock()
-		if now - (lastFlingTime[hitCharacter] or 0) < 0.5 then
-			return
+		for _, part in ipairs(overlapping) do
+			local hitCharacter = part.Parent
+
+			if not hitCharacter or hitCharacter == character then
+				continue
+			end
+
+			local otherHumanoid = hitCharacter:FindFirstChildOfClass("Humanoid")
+			local otherRoot = hitCharacter:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+			if not otherHumanoid or not otherRoot or otherHumanoid.Health <= 0 then
+				continue
+			end
+
+			local now = os.clock()
+			if now - (lastFlingTime[hitCharacter] or 0) < 0.5 then
+				continue
+			end
+			lastFlingTime[hitCharacter] = now
+
+			local direction = otherRoot.Position - root.Position
+			if direction.Magnitude < 0.1 then
+				direction = Vector3.new(0, 0, 1)
+			end
+			direction = direction.Unit
+
+			local flingVelocity = Instance.new("BodyVelocity")
+			flingVelocity.Name = "FallenFlingVelocity"
+			flingVelocity.MaxForce = Vector3.new(1, 1, 1) * math.huge
+			flingVelocity.Velocity = direction * CFG.FlingSpeed + Vector3.new(0, CFG.FlingUpkick, 0)
+			flingVelocity.Parent = otherRoot
+			Debris:AddItem(flingVelocity, 0.25)
+
+			divineBurst(otherRoot, 4, 0.25) -- smaller burst, as asked (was 7)
+			playImpactSound(otherRoot, 0.9)
 		end
-		lastFlingTime[hitCharacter] = now
-
-		local direction = otherRoot.Position - root.Position
-		if direction.Magnitude < 0.1 then
-			direction = Vector3.new(0, 0, 1)
-		end
-		direction = direction.Unit
-
-		local flingVelocity = Instance.new("BodyVelocity")
-		flingVelocity.Name = "FallenFlingVelocity"
-		flingVelocity.MaxForce = Vector3.new(1, 1, 1) * math.huge
-		flingVelocity.Velocity = direction * CFG.FlingSpeed + Vector3.new(0, CFG.FlingUpkick, 0)
-		flingVelocity.Parent = otherRoot
-		Debris:AddItem(flingVelocity, 0.25)
-
-		divineBurst(otherRoot, 7, 0.3)
-		playImpactSound(otherRoot, 1)
 	end)
 end
 
@@ -2681,6 +2933,79 @@ local function createToggleRow(parent: Instance, labelText: string, order: numbe
 	return button
 end
 
+local function createThemeSelectorRow(parent: Instance, order: number, onChange: (string) -> ())
+	local row = Instance.new("Frame")
+	row.Name = "ThemeRow"
+	row.Size = UDim2.new(1, -16, 0, 36)
+	row.BackgroundTransparency = 1
+	row.LayoutOrder = order
+	row.Parent = parent
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, 0, 0.4, 0)
+	label.BackgroundTransparency = 1
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 13
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.TextColor3 = DIVINE_WHITE
+	label.Text = "Naming Theme"
+	label.Parent = row
+
+	local buttons = Instance.new("Frame")
+	buttons.Size = UDim2.new(1, 0, 0.6, 0)
+	buttons.Position = UDim2.new(0, 0, 0.4, 0)
+	buttons.BackgroundTransparency = 1
+	buttons.Parent = row
+
+	local buttonLayout = Instance.new("UIListLayout")
+	buttonLayout.FillDirection = Enum.FillDirection.Horizontal
+	buttonLayout.Padding = UDim.new(0, 6)
+	buttonLayout.Parent = buttons
+
+	local options = { "Angel", "Chess" }
+	local optionButtons: {[string]: TextButton} = {}
+
+	local function refresh()
+		for name, button in pairs(optionButtons) do
+			local active = S.Settings.Theme == name
+			button.BackgroundColor3 = active and Color3.fromRGB(90, 60, 10) or Color3.fromRGB(40, 36, 48)
+			button.TextColor3 = active and DIVINE_GOLD or DIVINE_WHITE
+		end
+	end
+
+	for _, name in ipairs(options) do
+		local button = Instance.new("TextButton")
+		button.Size = UDim2.new(0.5, -3, 1, 0)
+		button.AutoButtonColor = false
+		button.Font = Enum.Font.GothamBold
+		button.TextSize = 13
+		button.Text = name
+		button.Parent = buttons
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 6)
+		corner.Parent = button
+
+		optionButtons[name] = button
+
+		button.Activated:Connect(function()
+			if S.Settings.Theme == name then
+				return
+			end
+
+			S.Settings.Theme = name
+			refresh()
+
+			local ok, err = pcall(onChange, name)
+			if not ok then
+				warn("[FallenArchangel] theme change error: " .. tostring(err))
+			end
+		end)
+	end
+
+	refresh()
+end
+
 local function buildSettingsGui()
 	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
 	if not playerGui then
@@ -2720,7 +3045,7 @@ local function buildSettingsGui()
 
 	local panel = Instance.new("Frame")
 	panel.Name = "Panel"
-	panel.Size = UDim2.new(0, 230, 0, 170)
+	panel.Size = UDim2.new(0, 230, 0, 210)
 	panel.Position = UDim2.new(1, -290, 1, -300)
 	panel.BackgroundColor3 = Color3.fromRGB(10, 8, 16)
 	panel.BackgroundTransparency = 0.1
@@ -2777,6 +3102,11 @@ local function buildSettingsGui()
 
 	createToggleRow(list, "Reduced VFX", 3, function(state)
 		S.Settings.ReducedVFX = state
+	end)
+
+	createThemeSelectorRow(list, 4, function(_themeName: string)
+		pcall(updateHotbar)
+		pcall(styleUltimateBar)
 	end)
 
 	toggleButton.Activated:Connect(function()
